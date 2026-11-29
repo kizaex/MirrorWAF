@@ -1,0 +1,12 @@
+﻿.runtime/
+bin/
+dist/
+build/
+*.spec
+.venv/
+__pycache__/
+*.log
+.mlai/
+nul
+.mlai/
+nul

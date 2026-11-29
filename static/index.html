@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="stand-token" content="__STAND_TOKEN__">
+<title>MirrorWAF — отчёт</title>
+<style>
+  :root {
+    --bg: #0e1117;
+    --panel: #151a22;
+    --panel-2: #1b222c;
+    --line: #263040;
+    --text: #d9dfe9;
+    --muted: #8a94a6;
+    --ok: #39c47a;
+    --info: #4aa3f0;
+    --warn: #e8b73a;
+    --alert: #e8564c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 28px 20px 60px; background: var(--bg); color: var(--text);
+    font: 14px/1.55 ui-monospace, "Cascadia Mono", Consolas, monospace;
+  }
+  h1 { font-size: 19px; margin: 0 0 4px; font-weight: 600; }
+  h2 { font-size: 14px; margin: 26px 0 10px; color: var(--muted); font-weight: 600;
+       text-transform: uppercase; letter-spacing: .08em; }
+  a { color: var(--info); }
+  .wrap { max-width: 1080px; margin: 0 auto; position: relative; z-index: 1; }
+  #art {
+    position: fixed; inset: 0; margin: 0; padding: 0; border: 0; background: none;
+    display: grid; place-items: center; overflow: hidden; pointer-events: none;
+    user-select: none; z-index: 0; color: var(--text); opacity: .16;
+    white-space: pre; letter-spacing: 0; line-height: 1.15; max-height: none;
+    /* static/art.txt: 165 колонок x 109 строк, ячейка Consolas = 0.6em по ширине
+       и 1.15em по высоте; один общий кегль -> сетка не деформируется. */
+    font-size: min(calc((100vw - 24px) / 165 / 0.6), calc((100vh - 24px) / 109 / 1.15));
+  }
+  .sub { color: var(--muted); margin: 0 0 18px; font-size: 12.5px; }
+  .toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 18px; }
+  button {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 8px; padding: 9px 14px; font: inherit; cursor: pointer;
+  }
+  button:hover { border-color: #3a4a63; }
+  button:disabled { opacity: .5; cursor: wait; }
+  .status { color: var(--muted); font-size: 12.5px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+  .stat {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px;
+  }
+  .stat .n { font-size: 26px; font-weight: 700; line-height: 1.1; }
+  .stat .k { color: var(--muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: .08em; }
+  .stat.ok .n { color: var(--ok); } .stat.info .n { color: var(--info); }
+  .stat.warn .n { color: var(--warn); } .stat.alert .n { color: var(--alert); }
+  .verdicts { display: grid; gap: 10px; }
+  .v {
+    background: var(--panel); border: 1px solid var(--line); border-left-width: 4px;
+    border-radius: 10px; padding: 12px 14px;
+  }
+  .v.ok { border-left-color: var(--ok); } .v.info { border-left-color: var(--info); }
+  .v.warn { border-left-color: var(--warn); } .v.alert { border-left-color: var(--alert); }
+  .v .head { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+  .v .badge {
+    font-size: 10.5px; text-transform: uppercase; letter-spacing: .09em; font-weight: 700;
+    padding: 2px 7px; border-radius: 999px; border: 1px solid currentColor;
+  }
+  .v.ok .badge { color: var(--ok); } .v.info .badge { color: var(--info); }
+  .v.warn .badge { color: var(--warn); } .v.alert .badge { color: var(--alert); }
+  .v .check { color: var(--muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: .07em; }
+  .v .title { font-size: 13.5px; }
+  .v .hint {
+    margin-top: 8px; padding: 8px 10px; border-radius: 8px; font-size: 12.5px;
+    background: var(--panel-2); border: 1px dashed var(--line); color: var(--text);
+  }
+  .v .hint b { color: var(--info); font-weight: 600; }
+  .v details { margin-top: 8px; }
+  .v summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+  pre {
+    background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px;
+    padding: 14px; overflow: auto; font-size: 12px; max-height: 520px; margin: 8px 0 0;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .meta { display: flex; gap: 18px; flex-wrap: wrap; color: var(--muted); font-size: 12.5px; margin: 16px 0 0; }
+  .meta b { color: var(--text); font-weight: 600; }
+  .mirror {
+    background: linear-gradient(180deg, #131a24, #111620);
+    border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; margin: 0 0 20px;
+  }
+  .mirror h2 { margin: 0; color: var(--text); }
+  .mirror .chain {
+    display: grid; gap: 8px; margin: 12px 0 0; padding: 0; list-style: none; counter-reset: leg;
+  }
+  .mirror .chain li {
+    display: grid; grid-template-columns: 22px 1fr; gap: 10px; align-items: baseline; font-size: 12.5px;
+  }
+  .mirror .chain li::before {
+    counter-increment: leg; content: counter(leg); color: var(--info);
+    font-size: 11px; font-weight: 700; border: 1px solid var(--line); border-radius: 999px;
+    width: 20px; height: 20px; display: grid; place-items: center;
+  }
+  .mirror .chain b { font-weight: 600; }
+  .mirror .chain span { color: var(--muted); }
+  .mirror p { margin: 12px 0 0; color: var(--muted); font-size: 12.5px; }
+  .fixes { display: grid; gap: 8px; }
+  .fix {
+    display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; align-items: baseline;
+    background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--info);
+    border-radius: 10px; padding: 10px 12px;
+  }
+  .fix time { color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .fix .t { font-weight: 600; font-size: 13px; }
+  .fix .d { color: var(--muted); font-size: 12.5px; grid-column: 1 / -1; }
+  .fix-empty {
+    color: var(--muted); font-size: 12.5px; border: 1px dashed var(--line);
+    border-radius: 10px; padding: 12px 14px;
+  }
+  .error { border: 1px solid var(--alert); border-left-width: 4px; border-radius: 10px;
+           padding: 12px 14px; color: #f2b5b0; background: #2a1614; }
+  @media (max-width: 520px) {
+    body { padding: 18px 12px 40px; }
+    .stat .n { font-size: 22px; }
+  }
+</style>
+</head>
+<body>
+<pre id="art" aria-hidden="true"></pre>
+<div class="wrap">
+  <h1>MirrorWAF &mdash; браузерный отчёт</h1>
+  <p class="sub">Зонд собирает отпечатки и шлёт их в <b>POST /api/telemetry</b>. Ниже — вердикты сервера
+    (ok / info / warn / alert) и сырой JSON-снимок для сравнения профилей.</p>
+
+  <section class="mirror" aria-labelledby="mirror-title">
+    <h2 id="mirror-title">Концепция «Зеркало»</h2>
+    <ol class="chain">
+      <li><b>Браузер</b><span>AdsPower, Camoufox или Firefox с FoxyProxy: SOCKS5 127.0.0.1:10808</span></li>
+      <li><b>Xray</b><span>VLESS/Reality в VPN-узел; напрямую наружу не уходит ничего</span></li>
+      <li><b>Cloudflare</b><span>внешний адрес стенда, colo и TLS-терминация на краю</span></li>
+      <li><b>Стенд</b><span>server.py сверяет IP, таймзону, язык и порядок заголовков</span></li>
+    </ol>
+    <p>Зеркало сходится, когда браузер и стенд видят один выход: один IP, одна таймзона, один язык.
+      Расхождение — утечка мимо туннеля; её показывает блок вердиктов ниже.</p>
+  </section>
+
+  <div class="toolbar">
+    <button id="rerun" type="button">Повторить замер</button>
+    <span class="status" id="status">сбор телеметрии…</span>
+  </div>
+
+  <div id="app"></div>
+
+  <h2>Автоматически исправлено (Self-Fix Log)</h2>
+  <div class="fixes" id="fixes" aria-live="polite"></div>
+</div>
+
+<script src="/static/fp.js"></script>
+<script>
+'use strict';
+
+const app = document.getElementById('app');
+const statusEl = document.getElementById('status');
+const rerunBtn = document.getElementById('rerun');
+const CHECK_TITLES = {
+  timezone: 'Таймзона',
+  os: 'Операционная система',
+  webrtc: 'WebRTC / IP',
+  proxy: 'Прокси и заголовки',
+  noise: 'Стабильность отпечатков',
+  fonts: 'Системные шрифты',
+  devices: 'Устройства и голоса',
+  screen: 'Разрешение и ядро',
+};
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function statCard(kind, label, value) {
+  const card = el('div', 'stat ' + kind);
+  card.appendChild(el('div', 'n', String(value)));
+  card.appendChild(el('div', 'k', label));
+  return card;
+}
+
+function verdictCard(item) {
+  const card = el('div', 'v ' + item.severity);
+  const head = el('div', 'head');
+  head.appendChild(el('span', 'badge', item.severity));
+  head.appendChild(el('span', 'check', CHECK_TITLES[item.check] || item.check));
+  head.appendChild(el('span', 'title', item.title));
+  card.appendChild(head);
+  if (item.fix_hint) {
+    const hint = el('div', 'hint');
+    hint.appendChild(el('b', null, 'Что делать: '));
+    hint.appendChild(document.createTextNode(item.fix_hint));
+    card.appendChild(hint);
+  }
+  const details = el('details');
+  details.appendChild(el('summary', null, 'детали'));
+  details.appendChild(el('pre', null, JSON.stringify(item.details, null, 2)));
+  card.appendChild(details);
+  return card;
+}
+
+function render(report, telemetry) {
+  app.textContent = '';
+  const s = report.summary || {};
+  const cards = el('div', 'cards');
+  cards.appendChild(statCard('alert', 'alert', s.alert || 0));
+  cards.appendChild(statCard('warn', 'warn', s.warn || 0));
+  cards.appendChild(statCard('info', 'info', s.info || 0));
+  cards.appendChild(statCard('ok', 'ok', s.ok || 0));
+  app.appendChild(cards);
+
+  const meta = el('div', 'meta');
+  const geo = report.geo || {};
+  const geoText = geo.status === 'success' || geo.status === 'partial'
+    ? [geo.country, geo.countryCode, geo.as, geo.timezone].filter(Boolean).join(' · ')
+    : (geo.reason || 'нет данных');
+  [
+    ['HTTP IP', report.observed_ip || '—'],
+    ['Гео IP', geoText],
+    ['Сессия', report.session_id || '—'],
+    ['UTC', report.received_at || '—'],
+  ].forEach(([k, v]) => {
+    const span = el('span');
+    span.appendChild(el('b', null, k + ': '));
+    span.appendChild(document.createTextNode(v));
+    meta.appendChild(span);
+  });
+  app.appendChild(meta);
+
+  const problems = (report.verdicts || []).filter((v) => v.severity === 'alert' || v.severity === 'warn');
+  app.appendChild(el('h2', null, problems.length ? 'Найденные несоответствия' : 'Несоответствий нет'));
+  const problemBox = el('div', 'verdicts');
+  if (problems.length === 0) {
+    const okCard = el('div', 'v ok');
+    okCard.appendChild(el('div', 'head', 'Все проверки пройдены без предупреждений'));
+    problemBox.appendChild(okCard);
+  } else {
+    problems.forEach((v) => problemBox.appendChild(verdictCard(v)));
+  }
+  app.appendChild(problemBox);
+
+  app.appendChild(el('h2', null, 'Все проверки по векторам'));
+  const all = el('div', 'verdicts');
+  (report.verdicts || []).forEach((v) => all.appendChild(verdictCard(v)));
+  app.appendChild(all);
+
+  const ex = telemetry.extended || {};
+  const brief = el('div', 'meta');
+  [
+    ['Canvas', (ex.canvas_hash_first || '—') + (ex.canvas_noise ? ' (шум!)' : '')],
+    ['WebGL', (ex.webgl_renderer || '—')],
+    ['WebRTC IP', (telemetry.webrtc_ips || []).join(', ') || '—'],
+    ['Шрифтов', String((ex.fonts_detected || []).length)],
+    ['Голосов', String((ex.speech_voices || []).length)],
+  ].forEach(([k, v]) => {
+    const span = el('span');
+    span.appendChild(el('b', null, k + ': '));
+    span.appendChild(document.createTextNode(v));
+    brief.appendChild(span);
+  });
+  app.appendChild(el('h2', null, 'Сводка зонда'));
+  app.appendChild(brief);
+
+  app.appendChild(el('h2', null, 'Сырой JSON (для сравнения профилей)'));
+  const raw = el('details');
+  raw.appendChild(el('summary', null, 'показать полный ответ сервера и отправленную телеметрию'));
+  raw.appendChild(el('pre', null, JSON.stringify({ telemetry, report }, null, 2)));
+  app.appendChild(raw);
+}
+
+async function run() {
+  rerunBtn.disabled = true;
+  statusEl.textContent = 'сбор телеметрии…';
+  app.textContent = '';
+  try {
+    const { telemetry, report } = await MirrorWAF.sendTelemetry();
+    render(report, telemetry);
+    statusEl.textContent = 'готово: ' + (report.verdicts || []).length + ' проверок, ' +
+      report.summary.alert + ' alert / ' + report.summary.warn + ' warn';
+  } catch (err) {
+    const box = el('div', 'error', 'Ошибка: ' + err.message);
+    app.appendChild(box);
+    statusEl.textContent = 'ошибка';
+  } finally {
+    rerunBtn.disabled = false;
+  }
+}
+
+async function loadSelfFix() {
+  const box = document.getElementById('fixes');
+  try {
+    const response = await fetch('/api/self-fix', { cache: 'no-store' });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const data = await response.json();
+    renderSelfFix(box, Array.isArray(data.items) ? data.items : []);
+  } catch (err) {
+    box.replaceChildren(el('div', 'fix-empty', 'Журнал недоступен: ' + err.message));
+  }
+}
+
+function renderSelfFix(box, items) {
+  box.replaceChildren();
+  if (!items.length) {
+    box.appendChild(el('div', 'fix-empty',
+      'Вмешательство не понадобилось: порты свободны, прокси Windows в исходном состоянии.'));
+    return;
+  }
+  items.slice(-8).reverse().forEach((item) => {
+    const card = el('div', 'fix');
+    card.appendChild(el('time', null, String(item.at || '').slice(11, 19) || '—'));
+    card.appendChild(el('div', 't', String(item.title || '?')));
+    card.appendChild(el('div', 'd', String(item.detail || '')));
+    box.appendChild(card);
+  });
+}
+
+rerunBtn.addEventListener('click', run);
+
+loadSelfFix();
+
+fetch('/static/art.txt')
+  .then((response) => (response.ok ? response.text() : ''))
+  .then((text) => { if (text) document.getElementById('art').textContent = text; })
+  .catch(() => {});
+
+run();
+</script>
+</body>
+</html>
