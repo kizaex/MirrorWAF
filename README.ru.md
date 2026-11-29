@@ -1,5 +1,17 @@
 [English](README.md) | **Русский**
 
+<p align="center">
+  <img src="static/art-header.png" width="860" alt="Марка MirrorWAF и схема контура">
+</p>
+
+<p align="center">
+  <a href="https://github.com/kizaex/MirrorWAF/releases/latest"><img src="https://img.shields.io/github/v/release/kizaex/MirrorWAF?label=release&color=2f81f7" alt="последний релиз"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3fb950" alt="лицензия: MIT"></a>
+  <img src="https://img.shields.io/badge/python-3.11%2B-3776ab" alt="python 3.11+">
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-6e7681" alt="платформа: Windows 10/11 x64">
+  <a href="https://github.com/kizaex/MirrorWAF/releases"><img src="https://img.shields.io/github/downloads/kizaex/MirrorWAF/total?label=downloads" alt="скачиваний"></a>
+</p>
+
 # MirrorWAF — автономный оркестратор стенда «Зеркало»
 
 Один скрипт, один консольный интерфейс. Из подписки он сам поднимает туннель и дальше
@@ -42,6 +54,21 @@
 браузерный зонд `static/fp.js`, который собирает Canvas/WebGL/Audio-отпечатки и сверяет
 их с серверной «истиной» (IP, таймзона, заголовки, WebRTC). Последний срез телеметрии
 стенд отдаёт оркестратору через `GET /api/telemetry/latest`.
+
+## Скачать
+
+[**MirrorWAF.exe v1.0.0 — Windows x64**](https://github.com/kizaex/MirrorWAF/releases/download/v1.0.0/MirrorWAF.exe)
+— 80 980 770 байт, один файл, собран с `--with-browser` (браузерная часть внутри).
+
+```
+sha256  a470fed5b59489f9afd954cef4a1170b3178c852c7ad7819fbae1ddd7e6bc46b
+```
+
+Бинарник не подписан, поэтому первый запуск встретит SmartScreen — «Windows защитила ваш
+компьютер» → *Подробнее* → *Выполнить в любом случае*; либо снимите метку заранее:
+`powershell -c "Unblock-File .\MirrorWAF.exe"`. Распаковывается в `%TEMP%`; если туда писать
+нельзя — `--runtime-tmpdir D:\MirrorWAF\tmp`. Сборка из исходников — раздел
+[«Сборка в `.exe`»](#сборка-в-exe).
 
 ## Требования
 
@@ -860,6 +887,7 @@ ASCII-арт на странице берётся из `static/art.txt` (165x109
 | `smoke_camoufox.py` | проверка параметров Camoufox без окна (и `--live`) |
 | `server.py`, `static/` | стенд: HTTPS-сервер, страница телеметрии, зонд `fp.js` |
 | `crypt_keys.json` | RSA-ключи для расшифровки `v2raytun://crypt/` |
+| `tools/bake_art.py` | запекает марку для консоли: `static/art-src.jpg` → `static/art.bin` (рядом кладёт `art-preview.png` для сравнения) |
 | `bin/xray/` | ядро Xray и geo-базы (скачиваются автоматически) |
 | `bin/cloudflared.exe` | бинарь quick tunnel |
 | `.runtime/` | состояние (`hwid`, `proxy_backup`, `last_link`), реестр процессов `pids.json`, кэш узлов `nodes.json`, кэш проб `probes_cache.json`, журнал `self_fix.json`, конфиг Xray, блокировки `orchestrator.lock` / `orchestrator.<профиль>.lock`, логи (`orchestrator.log`, `stand.log`); целиком в git не попадает |

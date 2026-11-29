@@ -1,5 +1,17 @@
 **English** | [Русский](README.ru.md)
 
+<p align="center">
+  <img src="static/art-app.png" width="320" alt="MirrorWAF emblem — the mark the console prints">
+</p>
+
+<p align="center">
+  <a href="https://github.com/kizaex/MirrorWAF/releases/latest"><img src="https://img.shields.io/github/v/release/kizaex/MirrorWAF?label=release&color=2f81f7" alt="latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3fb950" alt="license: MIT"></a>
+  <img src="https://img.shields.io/badge/python-3.11%2B-3776ab" alt="python 3.11+">
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-6e7681" alt="platform: Windows 10/11 x64">
+  <a href="https://github.com/kizaex/MirrorWAF/releases"><img src="https://img.shields.io/github/downloads/kizaex/MirrorWAF/total?label=downloads" alt="downloads"></a>
+</p>
+
 # MirrorWAF — a self-contained orchestrator for the mirror self-audit stand
 
 One script, one console interface. It takes a subscription link, brings up its own Xray
@@ -21,6 +33,21 @@ Camoufox -> SOCKS5 127.0.0.1:10808 -> Xray node -> Cloudflare -> stand
 
 Everything runs on one Windows machine. Camoufox, Xray and the stand are local; nothing
 leaves the box except the traffic itself.
+
+## Download
+
+[**MirrorWAF.exe v1.0.0 — Windows x64**](https://github.com/kizaex/MirrorWAF/releases/download/v1.0.0/MirrorWAF.exe)
+— 80 980 770 bytes, one file, built with `--with-browser` (the Camoufox part is inside).
+
+```
+sha256  a470fed5b59489f9afd954cef4a1170b3178c852c7ad7819fbae1ddd7e6bc46b
+```
+
+The binary is not code-signed, so the first launch meets SmartScreen — «Windows protected
+your PC» → *More info* → *Run anyway*; or clear the mark in advance with
+`powershell -c "Unblock-File .\MirrorWAF.exe"`. It unpacks itself into `%TEMP%`; if that path
+is not writable, pass `--runtime-tmpdir D:\MirrorWAF\tmp`. Building it yourself — see
+[Build a single .exe](#build-a-single-exe).
 
 ## Requirements
 
@@ -144,6 +171,8 @@ uv run python orchestrator.py --stop
 | `server.py`, `static/` | the local stand (FastAPI + one HTML page) |
 | `smoke_camoufox.py` | isolated smoke test for Camoufox launch parameters |
 | `build.py` | packs the project into `dist/MirrorWAF.exe` |
+| `crypt_keys.json` | RSA keys that open `v2raytun://crypt/` and `happ://crypt3/` links — the published client keys, not a project secret |
+| `tools/bake_art.py` | bakes the console emblem: `static/art-src.jpg` → `static/art.bin` |
 | `.runtime/state.json` | remembered link, HWID, language, proxy backup |
 
 ## Limits
@@ -160,5 +189,5 @@ uv run python orchestrator.py --stop
 uv run python build.py
 ```
 
-The result is `dist/MirrorWAF.exe` (~19 MB) with the stand inside; `--with-browser` adds
-the Camoufox part.
+The result is `dist/MirrorWAF.exe` (~19 MB, the stand inside); `--with-browser` adds
+the Camoufox part (~77 MB — that is what the v1.0.0 release ships).

@@ -1196,8 +1196,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="MirrorWAF",
-    description="Локальный стенд аудита утечек метаданных: сервер-анализатор (Этап 1).",
-    version="0.1.0",
+    description="Локальный стенд аудита утечек метаданных: сервер-анализатор MirrorWAF.",
+    version="1.0.0",
     lifespan=lifespan,
 )
 

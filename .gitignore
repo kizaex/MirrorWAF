@@ -8,5 +8,4 @@ __pycache__/
 *.log
 .mlai/
 nul
-.mlai/
-nul
+static/art-compare.png

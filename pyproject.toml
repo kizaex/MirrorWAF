@@ -1,8 +1,28 @@
 [project]
-name = "loopback-audit-lab"
-version = "0.1.0"
-description = "MirrorWAF — локальный стенд аудита утечек метаданных (Этап 1: сервер-анализатор)"
+name = "mirrorwaf"
+version = "1.0.0"
+description = "MirrorWAF — closed-loop VPN/Proxy traffic audit («Mirror») and isolated anti-detect browser sessions (Xray + Camoufox)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
+authors = [{ name = "MirrorWAF Contributors" }]
+keywords = [
+    "antidetect",
+    "browser-fingerprinting",
+    "camoufox",
+    "xray",
+    "vless",
+    "traffic-audit",
+    "waf",
+]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+]
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
@@ -16,3 +36,8 @@ dependencies = [
 browser = [
     "camoufox[geoip]>=0.5.9",
 ]
+
+[project.urls]
+Homepage = "https://github.com/kizaex/MirrorWAF"
+Releases = "https://github.com/kizaex/MirrorWAF/releases"
+Issues = "https://github.com/kizaex/MirrorWAF/issues"
