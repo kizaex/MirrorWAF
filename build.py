@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import shlex
 import subprocess
@@ -36,6 +37,11 @@ HIDDEN_IMPORTS = (
     "anyio._backends._asyncio",
 )
 EXCLUDES = ("tkinter", "matplotlib", "PyQt5", "PyQt6", "PySide6", "IPython", "pytest")
+#: Пакеты, которые читают файлы данных из своего каталога во время работы.
+#: Хуков PyInstaller для них нет, поэтому в бандл попадал только код, а
+#: language_tags\\data\\json\\index.json, fpgen\\data\\*.zst и territoryInfo.xml
+#: терялись: .exe падал FileNotFoundError при импорте camoufox.locales (issue #1).
+DATA_PACKAGES = ("camoufox", "playwright", "language_tags", "fpgen", "browserforge")
 
 
 def data_arg(source: Path, target: str) -> str:
@@ -65,6 +71,25 @@ def add_data_args() -> list[str]:
     ):
         if item.exists():
             args += ["--add-data", data_arg(item, target)]
+    return args
+
+
+def installed(module: str) -> bool:
+    return importlib.util.find_spec(module) is not None
+
+
+def browser_data_args() -> list[str]:
+    """--collect-all для пакетов, читающих свои файлы данных, если они установлены.
+
+    --collect-all добавляет и подмодули, и data-файлы; без него .exe находит
+    импорт language_tags, но не находит его json. browserforge ставится не во
+    всех окружениях (в camoufox 0.5.9 его заменил fpgen), поэтому список
+    фильтруется по факту установки.
+    """
+    args: list[str] = []
+    for name in DATA_PACKAGES:
+        if installed(name):
+            args += ["--collect-all", name]
     return args
 
 
@@ -105,7 +130,7 @@ def build_command(with_browser: bool, runtime_tmpdir: str | None = None) -> list
         # путь распаковки задаётся при сборке, а не правкой переменных окружения.
         cmd += ["--runtime-tmpdir", runtime_tmpdir]
     if with_browser:
-        cmd += ["--collect-all", "camoufox", "--collect-all", "playwright"]
+        cmd += browser_data_args()
     cmd.append(str(ENTRY))
     return cmd
 
@@ -144,6 +169,8 @@ def main() -> int:
         ))
         if not args.with_browser:
             print("браузерная часть (Camoufox) в сборку не входит: добавь --with-browser")
+        else:
+            print("данные пакетов: " + ", ".join(name for name in DATA_PACKAGES if installed(name)))
         print(" ".join(shlex.quote(part) for part in cmd))
         return 0
 
