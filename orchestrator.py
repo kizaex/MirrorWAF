@@ -106,6 +106,16 @@ REPUTATION_ALERT_RISK = 85
 #: Типы proxycheck.io, которые означают «датацентр», даже когда своего флага
 #: hosting в ответе нет.
 REPUTATION_HOSTING_TYPES = {"hosting", "vpn", "compromised server", "public proxy"}
+#: Признаки датацентра в имени провайдера. Нужны потому, что единственный
+#: источник, который прямо ставит флаг хостинга (ip-api), отвечает не всегда,
+#: а ipwho.is тип узла не сообщает — без эвристики серверный выход проходит за жилой.
+REPUTATION_HOSTING_NAME_HINTS = (
+    "hosting", "hostes", "datacenter", "data center", "colocation",
+    "cloud", "vps", "server", "dedicated", "backbone",
+)
+#: Добавка к риску, когда о флагах узла не сказал ни один источник: «неизвестно»
+#: не равно «чисто», и такой узел не должен стоять в таблице выше проверенного.
+REPUTATION_UNKNOWN_PENALTY = 12
 SOCKS_PORT_RANGE = (DEFAULT_PORT, DEFAULT_PORT + 20)
 
 # --------------------------------------------------------------------------
@@ -2356,15 +2366,19 @@ def probe_reputation(
         return {}
     # Версия в ключе: записи прежнего алгоритма (fraud 0/100 как «чисто») не должны
     # переживать смену правил — иначе час после правки таблица показывает старую ложь.
-    key = f"rep:v3:{ip}"
+    key = f"rep:v4:{ip}"
     if not fresh:
         cached = cache_get(key, REPUTATION_TTL)
         if isinstance(cached, dict) and isinstance(cached.get("risk"), int):
             return cached
     result: dict[str, Any] = {
-        "ip": ip, "asn": "", "isp": "", "hosting": None, "proxy": None,
+        "ip": ip, "asn": "", "isp": "", "hosting": False, "proxy": False,
         "mobile": None, "fraud": None, "risk": None, "clean": False,
         "abuser": False, "flags": [], "sources": [],
+        #: Установлен ли тип узла: ip-api прямо сказал hosting/нет, либо имя
+        #: провайдера выдало датацентр, либо proxycheck назвал тип датацентром.
+        #: Молчание источников — «неизвестно», а не «чисто».
+        "flags_known": False,
     }
     api = get_json(
         f"http://ip-api.com/json/{ip}?fields=status,as,asname,isp,org,reverse,proxy,hosting,mobile",
@@ -2380,6 +2394,7 @@ def probe_reputation(
             mobile=api.get("mobile"),
         )
         result["sources"].append("ip-api")
+        result["flags_known"] = True
     if not result["asn"]:
         who = get_json(f"https://ipwho.is/{ip}", port, timeout)
         if isinstance(who, dict) and who.get("success", True):
@@ -2388,12 +2403,32 @@ def probe_reputation(
                 result["asn"] = f"AS{conn.get('asn')} {conn.get('org') or ''}".strip()
             result["isp"] = str(conn.get("isp") or result["isp"])
             result["sources"].append("ipwho.is")
+        if not result["asn"]:
+            # Два независимых резолвера подряд молчат редко, но тогда имя
+            # провайдера берём ещё из одного: по нему ниже видно датацентр.
+            info = get_json(f"https://ipinfo.io/{ip}/json", port, timeout)
+            if isinstance(info, dict) and info.get("org"):
+                tag, _, name = str(info["org"]).partition(" ")
+                result["asn"] = f"{tag} {name}".strip()
+                result["isp"] = name
+                result["sources"].append("ipinfo.io")
+    # Эвристика по имени провайдера: ip-api часто недоступен, а ipwho.is про
+    # датацентр молчит, и тогда серверный выход проходит за жилой.
+    haystack = f"{result['asn']} {result['isp']}".lower()
+    if any(hint in haystack for hint in REPUTATION_HOSTING_NAME_HINTS):
+        result["hosting"] = True
+        result["flags_known"] = True
     proxycheck = probe_proxycheck(ip, timeout, port)
     if proxycheck:
         result["sources"].append("proxycheck.io")
         kind = proxycheck["type"].strip().lower()
+        if kind:
+            # Тип от proxycheck сам по себе «чистоту» не подтверждает: «Business»
+            # ничего про датацентр не доказывает, а «hosting/vpn» ставит флаг.
+            pass
         if kind in REPUTATION_HOSTING_TYPES:
             result["hosting"] = True
+            result["flags_known"] = True
         if proxycheck["proxy"] or kind == "vpn":
             result["proxy"] = True
         if kind == "compromised server":
@@ -2412,10 +2447,15 @@ def probe_reputation(
         if flagged
     ]
     result["risk"] = reputation_risk(result)
-    # «Чисто» ставим только когда его подтвердили два источника и ни один флаг не
-    # поднят: молчание источников — это «нет данных», а не чистый адрес.
+    if not result["flags_known"]:
+        # Ни один источник не смог сказать про хостинг/прокси: адрес не проверен
+        # по типу узла, и такой выход не должен выглядеть как проверенно чистый.
+        result["risk"] = min(result["risk"] + REPUTATION_UNKNOWN_PENALTY, 100)
+    # «Чисто» ставим только когда его подтвердили два источника, тип узла известен
+    # и ни один флаг не поднят: молчание источников — «нет данных», а не чистота.
     result["clean"] = (
         result["risk"] == 0
+        and result["flags_known"]
         and not result["hosting"]
         and not result["proxy"]
         and not result["abuser"]
@@ -5211,7 +5251,7 @@ def pick_node(nodes: list[Node], requested: int | None) -> Node:
 NODES_CACHE = RUNTIME_DIR / "nodes.json"
 #: Версия схемы кэша узлов: поднимать при смене правил оценки, иначе старые записи
 #: неделю выглядят свежими и подставляют прежние поля под новые колонки.
-NODES_CACHE_SCHEMA = 3
+NODES_CACHE_SCHEMA = 4
 #: Полчаса: заспамленный выход меняется быстрее, чем за шесть часов, и старый
 #: замер успевает подставить «чисто» узлу, который уже в чёрных списках.
 NODES_CACHE_TTL = 30 * 60.0
@@ -5364,11 +5404,17 @@ def _start_scored_xray(exe: Path, node: Node, port: int) -> tuple[subprocess.Pop
 
 
 def _waf_verdict(waf: dict[str, Any]) -> str:
+    """Вердикт по одной проверке: блок, пропуск или «нет данных».
+
+    «Нет ответа» — это не блокировка. Живой прогон показал обратное: discord и
+    x.com из некоторых сетей вообще не отвечают по TLS, и если считать это
+    блоком, узел получает ярлык грязного за свойство сети.
+    """
     if waf.get("blocked"):
         return "blocked"
     if waf.get("status_code"):
         return "pass"
-    return "fail"
+    return ""
 
 
 def _score_one(job: tuple[int, Node, Path, int, bool]) -> NodeScore:
@@ -5426,14 +5472,19 @@ def _score_one(job: tuple[int, Node, Path, int, bool]) -> NodeScore:
         waf_timeout = THOROUGH_WAF_TIMEOUT if thorough else 6.0
         if thorough:
             # Блок WAF — вердикт по большинству: одна случайная 403 отдаёт шум,
-            # а не блокировку выхода.
+            # а не блокировку выхода. Молчащие попытки голоса не имеют: сайт
+            # вполне может не открываться по TLS из этой сети.
             verdicts = [
                 _waf_verdict(waf_probe(port, timeout=waf_timeout))
                 for _ in range(THOROUGH_WAF_ATTEMPTS)
             ]
-            score.waf = max(set(verdicts), key=verdicts.count)
+            decisive = [verdict for verdict in verdicts if verdict]
+            if decisive:
+                score.waf = max(("pass", "blocked"), key=decisive.count)
+            else:
+                score.waf = "fail"
         else:
-            score.waf = _waf_verdict(waf_probe(port, timeout=waf_timeout))
+            score.waf = _waf_verdict(waf_probe(port, timeout=waf_timeout)) or "fail"
 
         if thorough:
             quality = probe_quality(port, samples=QUALITY_SAMPLES, timeout=waf_timeout)
