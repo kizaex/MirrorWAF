@@ -80,7 +80,7 @@ leaves the box except the traffic itself.
 - [Download](#download) · [Requirements](#requirements) · [Install](#install) · [Quick start](#quick-start)
 - [Nodes: the table comes before the tunnel](#nodes-the-table-comes-before-the-tunnel)
 - [The Mirror table and the fix policy](#the-mirror-table-and-the-fix-policy)
-- [Language](#language----lang-enru) · [Flags](#flags) · [Files](#files) · [Limits](#limits)
+- [Language](#language) · [Flags](#flags) · [Files](#files) · [Limits](#limits)
 - [Build a single .exe](#build-a-single-exe)
 - [Contributing](#contributing) · [Star the project](#star-the-project)
 
@@ -186,7 +186,9 @@ Item **1** splits the red rows by culprit:
 `--auto` takes the same path without questions, but it never swaps the node on its own:
 it prints the reason and exits with code 0 — pass `--node N` to pin a server.
 
-## Language — `--lang en|ru`
+## Language
+
+`--lang en|ru`.
 
 Resolution order: `--lang` beats the saved choice, the saved choice beats the system
 locale. A Russian locale means `ru`, anything else means `en`. The choice is stored in
