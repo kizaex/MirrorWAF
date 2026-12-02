@@ -92,12 +92,17 @@ PROTECTED_PROBE_URL = "https://discord.com/"
 #: С какого fraud-балла выход считается грязным. 21, а не 31: антифрод-системы
 #: режут уже с 25–30, и такой узел должен попадать в список починки, а не в «ок».
 REPUTATION_ALERT_SCORE = 21
-#: Нижние границы риска по типу узла. Хостинг не бывает «чистым» 0/100: антифрод
-#: режет датацентры по ASN ещё до поведения. Прокси/VPN и подавно, а уличённый
-#: в абузе адрес закрываем почти полностью.
-REPUTATION_HOSTING_FLOOR = 45
-REPUTATION_PROXY_FLOOR = 60
-REPUTATION_ABUSER_FLOOR = 85
+#: Вклады в риск репутации. Раньше это были нижние границы (хостинг — всегда 45,
+#: прокси — всегда 60), и они стирали середину: датацентр с чистым адресом и узел
+#: с высоким Fraud Score показывали одинаковые числа. Теперь вклады складываются,
+#: и риск отражает, сколько признаков у антифрода сразу, а не самый тяжёлый из них.
+REPUTATION_HOSTING_WEIGHT = 28
+REPUTATION_PROXY_WEIGHT = 25
+REPUTATION_ABUSER_WEIGHT = 40
+REPUTATION_FRAUD_WEIGHT = 0.35
+#: С какого итогового риска строка «Репутация IP» красная. Флаг абуза и fraud
+#: выше порога красят её и раньше — вклады лишь складывают признаки.
+REPUTATION_ALERT_RISK = 85
 #: Типы proxycheck.io, которые означают «датацентр», даже когда своего флага
 #: hosting в ответе нет.
 REPUTATION_HOSTING_TYPES = {"hosting", "vpn", "compromised server", "public proxy"}
@@ -2226,49 +2231,47 @@ def probe_fraud_score(
 def probe_proxycheck(
     ip: str, timeout: float = 10.0, port: int | None = None
 ) -> dict[str, Any]:
-    """Вердикт proxycheck.io без ключа: флаг прокси, тип узла и риск.
+    """Вердикт proxycheck.io без ключа: флаг прокси и тип узла.
 
     Второй независимый источник нужен потому, что ip-api и scamalytics не видят
     значительную часть серверных сетей: их «0/100 чисто» ничего не доказывает.
+    Поле ``risk`` не запрашиваем: на бесплатном тарифе оно бинарное — 0 у всех,
+    кроме 66 у каждого прокси/VPN, — и только повторяет флаг ``proxy``.
     """
     if not ip:
         return {}
-    data = get_json(
-        f"http://proxycheck.io/v2/{ip}?vpn=1&asn=1&risk=1", port, timeout
-    )
+    data = get_json(f"http://proxycheck.io/v2/{ip}?vpn=1&asn=1", port, timeout)
     if not isinstance(data, dict) or data.get("status") != "ok":
         return {}
     node = data.get(ip)
     if not isinstance(node, dict):
         return {}
-    risk = node.get("risk")
     return {
         "proxy": str(node.get("proxy") or "").strip().lower() == "yes",
         "type": str(node.get("type") or ""),
-        "risk": int(risk) if isinstance(risk, int) else None,
         "provider": str(node.get("provider") or ""),
     }
 
 
-def reputation_risk(result: dict[str, Any], proxycheck: dict[str, Any]) -> int:
-    """Итоговый риск 0..100: максимум источников плюс пол по типу узла.
+def reputation_risk(result: dict[str, Any]) -> int:
+    """Итоговый риск 0..100: сумма вкладов признаков, а не максимум с полами.
 
-    Fraud Score — единственная «сырая» цифра, но датацентр от неё чистым не
-    становится: антифрод режет хостинг по ASN ещё до поведения. Поэтому хостинг
-    поднимает риск до 45, прокси/VPN до 60, а замеченный абуз до 85.
+    Fraud Score — единственная внешняя оценка поведения, и он идёт в риск с
+    весом: засвеченный адрес с fraud 50 сам по себе даёт ~18, а вместе с
+    хостингом и прокси — почти 90. Риск proxycheck.io не учитывается: без ключа
+    он отдаёт 0 или 66 всем подряд, то есть повторяет свой же флаг прокси, а не
+    измеряет поведение.
     """
-    scores = [
-        value
-        for value in (result.get("fraud"), proxycheck.get("risk"))
-        if isinstance(value, int)
-    ]
-    risk = max(scores) if scores else 0
+    risk = 0
     if result.get("hosting"):
-        risk = max(risk, REPUTATION_HOSTING_FLOOR)
+        risk += REPUTATION_HOSTING_WEIGHT
     if result.get("proxy"):
-        risk = max(risk, REPUTATION_PROXY_FLOOR)
+        risk += REPUTATION_PROXY_WEIGHT
     if result.get("abuser"):
-        risk = max(risk, REPUTATION_ABUSER_FLOOR)
+        risk += REPUTATION_ABUSER_WEIGHT
+    fraud = result.get("fraud")
+    if isinstance(fraud, int):
+        risk += int(fraud * REPUTATION_FRAUD_WEIGHT)
     return min(risk, 100)
 
 
@@ -2285,7 +2288,7 @@ def probe_reputation(
         return {}
     # Версия в ключе: записи прежнего алгоритма (fraud 0/100 как «чисто») не должны
     # переживать смену правил — иначе час после правки таблица показывает старую ложь.
-    key = f"rep:v2:{ip}"
+    key = f"rep:v3:{ip}"
     cached = cache_get(key, REPUTATION_TTL)
     if isinstance(cached, dict) and isinstance(cached.get("risk"), int):
         return cached
@@ -2339,7 +2342,7 @@ def probe_reputation(
         )
         if flagged
     ]
-    result["risk"] = reputation_risk(result, proxycheck)
+    result["risk"] = reputation_risk(result)
     # «Чисто» ставим только когда его подтвердили два источника и ни один флаг не
     # поднят: молчание источников — это «нет данных», а не чистый адрес.
     result["clean"] = (
@@ -4439,7 +4442,7 @@ def build_ray_rows(
             status_rep = "unknown"
         elif rep.get("abuser") or any("абуз" in flag for flag in flags) or fraud_high:
             status_rep = "alert"
-        elif risk >= REPUTATION_ABUSER_FLOOR:
+        elif risk >= REPUTATION_ALERT_RISK:
             status_rep = "alert"
         else:
             # Хостинг и пометка «прокси/VPN» — правда про узел, а не про его
@@ -5134,7 +5137,7 @@ def pick_node(nodes: list[Node], requested: int | None) -> Node:
 NODES_CACHE = RUNTIME_DIR / "nodes.json"
 #: Версия схемы кэша узлов: поднимать при смене правил оценки, иначе старые записи
 #: неделю выглядят свежими и подставляют прежние поля под новые колонки.
-NODES_CACHE_SCHEMA = 2
+NODES_CACHE_SCHEMA = 3
 #: Полчаса: заспамленный выход меняется быстрее, чем за шесть часов, и старый
 #: замер успевает подставить «чисто» узлу, который уже в чёрных списках.
 NODES_CACHE_TTL = 30 * 60.0
@@ -5155,7 +5158,7 @@ class NodeScore:
     hosting: bool = False
     proxy: bool = False
     fraud: int | None = None
-    #: Итоговый риск репутации 0..100 (максимум источников + пол по типу узла).
+    #: Итоговый риск репутации 0..100 (сумма вкладов признаков, fraud с весом).
     #: ``None`` — источники молчали, и «чисто» тогда не ставится.
     rep_risk: int | None = None
     clean: bool = False
@@ -5182,11 +5185,11 @@ def node_risk(score: NodeScore) -> int:
     else:
         # Старые записи кэша без risk: считаем по флагам, чтобы рейтинг не прыгал.
         if score.hosting:
-            risk += REPUTATION_HOSTING_FLOOR
+            risk += REPUTATION_HOSTING_WEIGHT
         if score.proxy:
-            risk += 20
+            risk += REPUTATION_PROXY_WEIGHT
         if isinstance(score.fraud, int):
-            risk += int(score.fraud * 0.4)
+            risk += int(score.fraud * REPUTATION_FRAUD_WEIGHT)
     if score.waf == "blocked":
         risk += 35
     # «нет данных» по WAF — это проблема сети до проверочной страницы, а не узла:
