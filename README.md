@@ -9,13 +9,54 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3fb950" alt="license: MIT"></a>
   <img src="https://img.shields.io/badge/python-3.11%2B-3776ab" alt="python 3.11+">
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-6e7681" alt="platform: Windows 10/11 x64">
+  <a href="https://github.com/kizaex/MirrorWAF/actions/workflows/ci.yml"><img src="https://github.com/kizaex/MirrorWAF/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/kizaex/MirrorWAF/releases"><img src="https://img.shields.io/github/downloads/kizaex/MirrorWAF/total?label=downloads" alt="downloads"></a>
 </p>
 
-# MirrorWAF — a self-contained orchestrator for the mirror self-audit stand
+# MirrorWAF — see exactly what a website sees about your browser and your VPN node
 
-One script, one console interface. It takes a subscription link, brings up its own Xray
-tunnel, and then runs one of three scenarios:
+Antifraud does not block "a VPN". It blocks the mismatches: a Dutch IP next to a
+`Asia/Hong_Kong` timezone, a WebRTC address that betrays the real one, a canvas hash that
+changes between two reloads, a residential profile on a hosting ASN. MirrorWAF finds those
+mismatches on your own machine and prints them as one table — the browser's view on the left,
+your node's view on the right, `OK` / `WARN` / `ERROR` in between, and a fix on the spot.
+
+No cloud, no accounts, no telemetry of its own: the stand, the browser and the tunnel all run
+locally on one Windows box.
+
+## What you get
+
+```
+| parameter            | fact: what the stand saw | reference                    | status |
+| IP exit              | 185.244.208.231          | 185.244.208.231              | OK     |
+| Country/city         | HK Hong Kong             | HK Hong Kong                 | OK     |
+| Timezone             | Asia/Hong_Kong           | Asia/Hong_Kong               | OK     |
+| Language             | zh-HK                    | zh-HK                        | OK     |
+| Screen               | 1920x1080, integers      | 1920x1080, whole pixels       | OK     |
+| WebRTC               | 185.244.208.231          | hidden or equal to exit IP    | OK     |
+| Canvas/Audio noise   | canvas stable, audio stable | fingerprint stable        | OK     |
+| WebGL                | ANGLE (NVIDIA D3D11)     | renderer matches stated OS    | OK     |
+| TLS fingerprint (JA4)| t13d1516h2_…            | same as a real Firefox        | OK     |
+| IP reputation        | AS203154 (hosting), risk 53 | no abuse, fraud < 21       | info   |
+| WAF check            | HTTP 403, request denied | a protected site lets you in  | ERROR  |
+```
+
+Above is the "mirror" block — only what the browser itself reported. Below it, the same table
+for our own probes through the node (TLS, DNS via SOCKS, TCP stack, reputation, WAF). Rows in
+red are split by culprit: configuration and browser are fixed automatically, a dirty node is
+never swapped blindly — you pick from the scored table.
+
+## Who it is for
+
+- **anti-detect / multi-account operators** who need to know why an account got burned
+  before touching a profile;
+- **people running a VLESS subscription** who want the cleanest node chosen by evidence
+  (exit IP, ASN, fraud, WAF) rather than by ping;
+- **privacy engineers and QA** who test fingerprint consistency (Camoufox, WebRTC, DNS,
+  JA4) without shipping the traffic to a third-party checker;
+- **anyone debugging "the site says I'm a bot"** and wanting a local, reproducible answer.
+
+## How it works
 
 ```
 MirrorWAF: subscription -> Xray -> Cloudflare check -> one of three scenarios
@@ -34,6 +75,15 @@ Camoufox -> SOCKS5 127.0.0.1:10808 -> Xray node -> Cloudflare -> stand
 Everything runs on one Windows machine. Camoufox, Xray and the stand are local; nothing
 leaves the box except the traffic itself.
 
+## Contents
+
+- [Download](#download) · [Requirements](#requirements) · [Install](#install) · [Quick start](#quick-start)
+- [Nodes: the table comes before the tunnel](#nodes-the-table-comes-before-the-tunnel)
+- [The Mirror table and the fix policy](#the-mirror-table-and-the-fix-policy)
+- [Language](#language----lang-enru) · [Flags](#flags) · [Files](#files) · [Limits](#limits)
+- [Build a single .exe](#build-a-single-exe)
+- [Contributing](#contributing) · [Star the project](#star-the-project)
+
 ## Download
 
 [**MirrorWAF.exe v1.1.0 — Windows x64**](https://github.com/kizaex/MirrorWAF/releases/download/v1.1.0/MirrorWAF.exe)
@@ -45,9 +95,10 @@ sha256  b802a5a44f6a3e19beab82caf5270a57698949ee5a12b14593034b263a8efda2
 
 The binary is not code-signed, so the first launch meets SmartScreen — «Windows protected
 your PC» → *More info* → *Run anyway*; or clear the mark in advance with
-`powershell -c "Unblock-File .\MirrorWAF.exe"`. It unpacks itself into `%TEMP%`; if that path
-is not writable, pass `--runtime-tmpdir D:\MirrorWAF\tmp`. Building it yourself — see
-[Build a single .exe](#build-a-single-exe).
+`powershell -c "Unblock-File .\MirrorWAF.exe"`. It unpacks itself into `%TEMP%`, so run it
+from a normal user profile; the unpack directory is fixed at build time
+(`python build.py --runtime-tmpdir D:\MirrorWAF\tmp`), not a runtime flag.
+Building it yourself — see [Build a single .exe](#build-a-single-exe).
 
 ## Requirements
 
@@ -103,7 +154,8 @@ Measurements are cached for **30 minutes** in `.runtime/nodes.json`, keyed by no
 every table prints how old the measurement is (`measured: 12 min ago (cache kept 30 min)`).
 Without a fresh cache the nodes are measured in parallel, four at a time, each on its own
 temporary port: exit IP, ASN and hosting flags, reputation across several providers,
-WAF verdict and TCP latency.
+WAF verdict and TCP latency. `--thorough` drops the cache and adds a connection column
+(packet loss, jitter, throughput).
 
 ## The Mirror table and the fix policy
 
@@ -191,3 +243,17 @@ uv run python build.py
 
 The result is `dist/MirrorWAF.exe` (~19 MB, the stand inside); `--with-browser` adds
 the Camoufox part (~77 MB — that is what the v1.1.0 release ships).
+
+## Contributing
+
+Bug reports and pull requests are welcome. A good report contains: the mode you ran
+(`--mode mirror|browser|system`), the table rows in `ERROR`, and `--help` output.
+Use [Discussions](https://github.com/kizaex/MirrorWAF/discussions) for questions and
+node/subscription experience, [Issues](https://github.com/kizaex/MirrorWAF/issues) for
+reproducible bugs. Build and run first — see [Install](#install); the CI workflow checks
+that the tree compiles and that `pyproject.toml` and `server.py` carry the same version.
+
+## Star the project
+
+If the table saved you an account or an evening of guessing: a star is what makes the next
+person find MirrorWAF. It is the only promotion this project has.

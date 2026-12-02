@@ -9,19 +9,34 @@ requires-python = ">=3.11"
 authors = [{ name = "MirrorWAF Contributors" }]
 keywords = [
     "antidetect",
+    "antidetect-browser",
     "browser-fingerprinting",
     "camoufox",
     "xray",
     "vless",
     "traffic-audit",
     "waf",
+    "webrtc-leak",
+    "timezone-mismatch",
+    "ip-reputation",
+    "fraud-score",
+    "proxy-check",
+    "tls-fingerprint",
+    "ja4",
+    "privacy",
+    "windows",
 ]
 classifiers = [
     "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
     "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Topic :: Internet :: Proxy Servers",
     "Topic :: Security",
+    "Topic :: System :: Networking :: Monitoring",
 ]
 dependencies = [
     "fastapi>=0.115",

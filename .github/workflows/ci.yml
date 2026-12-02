@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile the tree
+        run: python -m compileall -q orchestrator.py server.py build.py smoke_camoufox.py tools
+
+      - name: Version in pyproject and server.py matches
+        run: |
+          python -c "import re, pathlib, sys, tomllib; v = tomllib.load(open('pyproject.toml', 'rb'))['project']['version']; s = pathlib.Path('server.py').read_text(encoding='utf-8'); m = re.search(r'version=\"([^\"]+)\"', s); print('pyproject', v, '| server.py', m.group(1)); sys.exit(0 if v == m.group(1) else 1)"
