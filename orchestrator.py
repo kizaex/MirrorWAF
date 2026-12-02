@@ -2427,10 +2427,8 @@ def probe_reputation(
     if proxycheck:
         result["sources"].append("proxycheck.io")
         kind = proxycheck["type"].strip().lower()
-        if kind:
-            # Тип от proxycheck сам по себе «чистоту» не подтверждает: «Business»
-            # ничего про датацентр не доказывает, а «hosting/vpn» ставит флаг.
-            pass
+        # Тип от proxycheck сам по себе «чистоту» не подтверждает: «Business»
+        # ничего про датацентр не доказывает, а «hosting/vpn» ставит флаг.
         if kind in REPUTATION_HOSTING_TYPES:
             result["hosting"] = True
             result["flags_known"] = True
