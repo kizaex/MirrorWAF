@@ -2070,6 +2070,61 @@ def waf_probe(
     }
 
 
+#: Серия замеров для качества связи: по ней видно потери и джиттер.
+QUALITY_SAMPLES = 5
+QUALITY_LATENCY_URL = "https://www.cloudflare.com/cdn-cgi/trace"
+QUALITY_DOWNLOAD_URL = "https://speed.cloudflare.com/__down?bytes=1048576"
+
+
+def probe_quality(
+    port: int = DEFAULT_PORT,
+    samples: int = QUALITY_SAMPLES,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Качество связи через узел: задержки, джиттер, потери и скорость загрузки.
+
+    Один ответ trace доказывает лишь, что узел жив. Потерянный пакет и рывки
+    задержки видно только на серии запросов, поэтому ``--thorough`` делает их
+    несколько подряд и сверху качает мегабайт: медленный, но чистый выход без
+    этого выглядит в таблице таким же, как стабильный.
+    """
+    attempts = max(1, samples)
+    latencies: list[int] = []
+    for _ in range(attempts):
+        started = time.time()
+        try:
+            status, _body = http_get(QUALITY_LATENCY_URL, port, timeout=timeout)
+        except Exception:  # noqa: BLE001 - потерянный пакет это не падение узла
+            continue
+        if status == 200:
+            latencies.append(int((time.time() - started) * 1000))
+    result: dict[str, Any] = {
+        "samples": attempts,
+        "latency_ms": None,
+        "jitter_ms": None,
+        "loss_pct": round((attempts - len(latencies)) * 100 / attempts),
+        "speed_kbps": None,
+        "error": "",
+    }
+    if not latencies:
+        result["error"] = "нет ответа через узел"
+        result["loss_pct"] = 100
+        return result
+    result["latency_ms"] = min(latencies)
+    if len(latencies) > 1:
+        jitter = [abs(b - a) for a, b in zip(latencies, latencies[1:])]
+        result["jitter_ms"] = round(sum(jitter) / len(jitter))
+    started = time.time()
+    try:
+        status, body = http_get(QUALITY_DOWNLOAD_URL, port, timeout=max(timeout * 2, 30.0))
+    except Exception:  # noqa: BLE001 - скорость не померилась, остальное остаётся
+        status, body = 0, ""
+    elapsed = time.time() - started
+    if status == 200 and body and elapsed > 0:
+        result["speed_kbps"] = int(len(body.encode("utf-8")) * 8 / elapsed / 1000)
+    return result
+
+
 # --------------------------------------------------------------------------
 # внешние пробы: DNS-утечка, репутация выхода, TLS/TCP-стек узла
 # --------------------------------------------------------------------------
@@ -2079,6 +2134,15 @@ DNS_CACHE_TTL = 300.0
 PEET_CACHE_TTL = 300.0
 REPUTATION_TTL = 3600.0
 SCORE_MIN_INTERVAL = 1.2
+#: Тщательная проверка (--thorough): время не жалеем, жалеем точность.
+#: Один ответ «узел жив» ничего не говорит о потере пакетов и рывках задержки,
+#: поэтому запросы повторяются, а репутация берётся заново, а не из часового кэша.
+THOROUGH_START_SECONDS = 20.0
+THOROUGH_TRACE_TIMEOUT = 15.0
+THOROUGH_TRACE_ATTEMPTS = 3
+THOROUGH_REPUTATION_TIMEOUT = 20.0
+THOROUGH_WAF_TIMEOUT = 20.0
+THOROUGH_WAF_ATTEMPTS = 3
 PROBE_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0"
 _SCORE_LOCK = threading.Lock()
 _LAST_SCORE_CALL = 0.0
@@ -2276,22 +2340,27 @@ def reputation_risk(result: dict[str, Any]) -> int:
 
 
 def probe_reputation(
-    ip: str, timeout: float = 10.0, port: int | None = None
+    ip: str,
+    timeout: float = 10.0,
+    port: int | None = None,
+    fresh: bool = False,
 ) -> dict[str, Any]:
     """Репутация выхода: ip-api + proxycheck.io + Fraud Score, итог в ``risk``.
 
     ``port`` — SOCKS-порт узла: когда прямое соединение со стендом закрыто,
     те же источники опрашиваются через сам выход, и «нет данных» больше не
-    притворяется чистым адресом.
+    притворяется чистым адресом. ``fresh`` — обойти часовой кэш: тщательной
+    проверке нужен текущий ответ источников, а не вчерашний вердикт.
     """
     if not ip:
         return {}
     # Версия в ключе: записи прежнего алгоритма (fraud 0/100 как «чисто») не должны
     # переживать смену правил — иначе час после правки таблица показывает старую ложь.
     key = f"rep:v3:{ip}"
-    cached = cache_get(key, REPUTATION_TTL)
-    if isinstance(cached, dict) and isinstance(cached.get("risk"), int):
-        return cached
+    if not fresh:
+        cached = cache_get(key, REPUTATION_TTL)
+        if isinstance(cached, dict) and isinstance(cached.get("risk"), int):
+            return cached
     result: dict[str, Any] = {
         "ip": ip, "asn": "", "isp": "", "hosting": None, "proxy": None,
         "mobile": None, "fraud": None, "risk": None, "clean": False,
@@ -4686,8 +4755,13 @@ class MirrorState:
 
     def refresh_scores(self) -> list[NodeScore]:
         """Кнопка R: перемерить подписку, не дожидаясь истечения кэша."""
-        console.print("[dim]переоцениваю узлы: IP, репутация, WAF, пинг[/dim]")
-        self.scores = score_nodes(self.nodes, self.xray_exe)
+        thorough = bool(getattr(self.args, "thorough", False))
+        console.print(
+            "[dim]переоцениваю узлы: IP, репутация, WAF, пинг"
+            + (", качество связи" if thorough else "")
+            + "[/dim]"
+        )
+        self.scores = score_nodes(self.nodes, self.xray_exe, thorough=thorough)
         return self.scores
 
     def choose_node_for_fix(self) -> bool:
@@ -5164,6 +5238,10 @@ class NodeScore:
     clean: bool = False
     waf: str = ""
     rtt_ms: int = 0
+    #: Качество связи из серии замеров (--thorough). ``None`` — не мерили.
+    jitter_ms: int | None = None
+    loss_pct: int | None = None
+    speed_kbps: int | None = None
     risk: int = 999
     error: str = ""
 
@@ -5285,15 +5363,23 @@ def _start_scored_xray(exe: Path, node: Node, port: int) -> tuple[subprocess.Pop
     return process, config_path
 
 
-def _score_one(job: tuple[int, Node, Path, int]) -> NodeScore:
-    index, node, exe, port = job
+def _waf_verdict(waf: dict[str, Any]) -> str:
+    if waf.get("blocked"):
+        return "blocked"
+    if waf.get("status_code"):
+        return "pass"
+    return "fail"
+
+
+def _score_one(job: tuple[int, Node, Path, int, bool]) -> NodeScore:
+    index, node, exe, port, thorough = job
     score = NodeScore(key=node_key(node), index=index, remark=node.remark)
     process: subprocess.Popen | None = None
     config_path: Path | None = None
     started = time.time()
     try:
         process, config_path = _start_scored_xray(exe, node, port)
-        deadline = time.time() + 8
+        deadline = time.time() + (THOROUGH_START_SECONDS if thorough else 8)
         while time.time() < deadline:
             if process.poll() is not None:
                 score.error = "xray завершился при старте"
@@ -5305,16 +5391,29 @@ def _score_one(job: tuple[int, Node, Path, int]) -> NodeScore:
             score.error = "xray не открыл порт"
             return score
 
-        trace_started = time.time()
-        trace = cloudflare_trace(port, timeout=8.0)
-        if not trace.ip:
+        trace_attempts = THOROUGH_TRACE_ATTEMPTS if thorough else 1
+        trace_timeout = THOROUGH_TRACE_TIMEOUT if thorough else 8.0
+        trace = None
+        for _ in range(trace_attempts):
+            trace_started = time.time()
+            trace = cloudflare_trace(port, timeout=trace_timeout)
+            if trace.ip:
+                break
+        if trace is None or not trace.ip:
             score.error = "нет ответа Cloudflare через узел"
             return score
         score.ip = trace.ip
         score.country = trace.geo_country or trace.country
         score.rtt_ms = int((time.time() - trace_started) * 1000)
 
-        rep = probe_reputation(trace.ip, timeout=4.0, port=port)
+        rep_timeout = THOROUGH_REPUTATION_TIMEOUT if thorough else 4.0
+        rep = probe_reputation(trace.ip, timeout=rep_timeout, port=port, fresh=thorough)
+        if thorough and len(rep.get("sources") or []) < 2:
+            # Один источник мог промолчать именно сейчас: тщательная проверка
+            # повторяет опрос, прежде чем записать «нет данных».
+            retry = probe_reputation(trace.ip, timeout=rep_timeout, port=port, fresh=True)
+            if len(retry.get("sources") or []) > len(rep.get("sources") or []):
+                rep = retry
         score.asn = str(rep.get("asn") or rep.get("isp") or "")
         score.hosting = bool(rep.get("hosting"))
         score.proxy = bool(rep.get("proxy"))
@@ -5324,13 +5423,23 @@ def _score_one(job: tuple[int, Node, Path, int]) -> NodeScore:
             score.rep_risk = rep["risk"]
         score.clean = bool(rep.get("clean"))
 
-        waf = waf_probe(port, timeout=6.0)
-        if waf.get("blocked"):
-            score.waf = "blocked"
-        elif waf.get("status_code"):
-            score.waf = "pass"
+        waf_timeout = THOROUGH_WAF_TIMEOUT if thorough else 6.0
+        if thorough:
+            # Блок WAF — вердикт по большинству: одна случайная 403 отдаёт шум,
+            # а не блокировку выхода.
+            verdicts = [
+                _waf_verdict(waf_probe(port, timeout=waf_timeout))
+                for _ in range(THOROUGH_WAF_ATTEMPTS)
+            ]
+            score.waf = max(set(verdicts), key=verdicts.count)
         else:
-            score.waf = "fail"
+            score.waf = _waf_verdict(waf_probe(port, timeout=waf_timeout))
+
+        if thorough:
+            quality = probe_quality(port, samples=QUALITY_SAMPLES, timeout=waf_timeout)
+            score.jitter_ms = quality.get("jitter_ms")
+            score.loss_pct = quality.get("loss_pct")
+            score.speed_kbps = quality.get("speed_kbps")
         score.risk = node_risk(score)
         return score
     except Exception as exc:  # noqa: BLE001 - узел может упасть по-разному
@@ -5352,6 +5461,7 @@ def score_nodes(
     exe: Path,
     workers: int = SCORE_WORKERS,
     limit: int | None = None,
+    thorough: bool = False,
 ) -> list[NodeScore]:
     """Параллельно замеряет узлы подписки и возвращает их от лучшего к худшему.
 
@@ -5360,6 +5470,8 @@ def score_nodes(
     поднимается на своём временном порту и отдаёт IP, ASN, флаги hosting/proxy,
     fraud score и вердикт WAF; свежий результат кэшируется в .runtime/nodes.json.
     ``limit`` экономит время на больших подписках: оцениваются первые N узлов.
+    ``thorough`` жертвует временем ради точности: кэш не читается, пробы
+    повторяются, WAF решается большинством, а связь меряется серией запросов.
     """
     cached = {
         str(item.get("key")): item
@@ -5372,7 +5484,7 @@ def score_nodes(
         if limit is not None and index > limit:
             break
         hit = cached.get(node_key(node))
-        if hit and not hit.get("error"):
+        if hit and not hit.get("error") and not thorough:
             known = {k: v for k, v in hit.items() if k in NodeScore.__annotations__}
             scores.append(NodeScore(**known))
             continue
@@ -5382,7 +5494,7 @@ def score_nodes(
     if len(ports) < len(jobs):
         console.print(f"[yellow]свободных портов меньше, чем узлов: оценю {len(ports)}[/yellow]")
     work = [
-        (index, node, exe, ports[offset])
+        (index, node, exe, ports[offset], thorough)
         for offset, (index, node) in enumerate(jobs)
         if offset < len(ports)
     ]
@@ -5409,6 +5521,19 @@ def sort_scores(scores: list[NodeScore]) -> list[NodeScore]:
     )
 
 
+def _quality_cell(score: NodeScore) -> str:
+    """Потери, джиттер и скорость одной ячейкой: их читают вместе."""
+    parts = []
+    if isinstance(score.loss_pct, int):
+        style = "red" if score.loss_pct else "green"
+        parts.append(f"[{style}]{score.loss_pct}%[/{style}]")
+    if isinstance(score.jitter_ms, int):
+        parts.append(f"{score.jitter_ms}мс")
+    if isinstance(score.speed_kbps, int):
+        parts.append(f"{score.speed_kbps / 1024:.0f}Мбит")
+    return " · ".join(parts) or "н/д"
+
+
 def render_scores(
     scores: list[NodeScore], chosen: int | None = None, limit: int | None = None
 ) -> None:
@@ -5423,26 +5548,34 @@ def render_scores(
     table.add_column("репутация")
     table.add_column("WAF")
     table.add_column("мс", justify="right")
+    #: Колонка связи заполняется только в --thorough: без серии замеров потерь
+    #: и джиттера не существует, а пустой столбец в обычном скане — шум.
+    quality = any(score.loss_pct is not None for score in scores)
+    if quality:
+        table.add_column("связь", justify="right")
     table.add_column("", justify="center")
     for score in shown:
         mark = "[bold green]✔[/bold green]" if score.index == chosen else ""
         if score.error:
-            table.add_row(str(score.index), score.remark, score.error[:40], "-", "-", "-", "-", mark)
+            row = [str(score.index), score.remark, score.error[:40], "-", "-", "-", "-"]
+            table.add_row(*(row + ["-"] if quality else row), mark)
             continue
         flags = []
         if score.hosting:
             flags.append("хостинг")
         if score.proxy:
             flags.append("прокси")
-        table.add_row(
+        cells = [
             str(score.index), score.remark,
             f"{score.ip or '?'}\n{score.asn[:38] or '?'}",
             f"{score.rep_risk}/100" if isinstance(score.rep_risk, int) else "н/д",
             "[green]чисто[/green]" if score.clean else (", ".join(flags) or "шум"),
             {"pass": "прошёл", "blocked": "блок", "fail": "н/д"}.get(score.waf, score.waf or "?"),
             str(score.rtt_ms) if score.rtt_ms else "-",
-            mark,
-        )
+        ]
+        if quality:
+            cells.append(_quality_cell(score))
+        table.add_row(*cells, mark)
     console.print(table)
     console.print(nodes_cache_note())
     clean = [score for score in scores if score.clean]
@@ -5467,8 +5600,11 @@ def subscription_scan(nodes: list[Node], exe: Path, args: argparse.Namespace) ->
     Пустая подписка на 40 узлов — это 5–10 минут на четырёх потоках, поэтому
     спрашиваем один раз и только когда кэш не покрывает подписку.
     """
-    if args.score or args.auto:
-        return score_nodes(nodes, exe)
+    thorough = bool(getattr(args, "thorough", False))
+    # Тщательная проверка не имеет смысла поверх кэша: она затем и нужна, чтобы
+    # увидеть текущее состояние узла, а не час назад записанное.
+    if args.score or args.auto or thorough:
+        return score_nodes(nodes, exe, thorough=thorough)
     cached = [item for item in (load_nodes_cache().get("nodes") or []) if isinstance(item, dict)]
     covered = {str(item.get("key")) for item in cached if not item.get("error")}
     need_question = len(nodes) > SCAN_SAMPLE and len(covered) < len(nodes) * 0.6
@@ -6115,6 +6251,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help=f"защищённая страница для проверки WAF (по умолчанию {PROTECTED_PROBE_URL})")
     parser.add_argument("--deep", action="store_true",
                         help="снять JA4 самого Camoufox (вторая вкладка tls.peet.ws) — медленнее на пару секунд")
+    parser.add_argument("--thorough", action="store_true",
+                        help="тщательная оценка узлов: без кэша, пробы с повторами, "
+                             "замер потерь, джиттера и скорости (дольше в разы)")
     parser.add_argument("--score", action="store_true",
                         help="оценить узлы подписки параллельно и взять наименее рискованный (кэш .runtime/nodes.json)")
     parser.set_defaults()
