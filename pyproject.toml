@@ -1,6 +1,6 @@
 [project]
 name = "mirrorwaf"
-version = "1.0.0"
+version = "1.1.0"
 description = "MirrorWAF — closed-loop VPN/Proxy traffic audit («Mirror») and isolated anti-detect browser sessions (Xray + Camoufox)"
 readme = "README.md"
 license = "MIT"

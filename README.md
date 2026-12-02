@@ -36,11 +36,11 @@ leaves the box except the traffic itself.
 
 ## Download
 
-[**MirrorWAF.exe v1.0.0 — Windows x64**](https://github.com/kizaex/MirrorWAF/releases/download/v1.0.0/MirrorWAF.exe)
-— 80 980 770 bytes, one file, built with `--with-browser` (the Camoufox part is inside).
+[**MirrorWAF.exe v1.1.0 — Windows x64**](https://github.com/kizaex/MirrorWAF/releases/download/v1.1.0/MirrorWAF.exe)
+— 82 761 061 bytes, one file, built with `--with-browser` (the Camoufox part is inside).
 
 ```
-sha256  a470fed5b59489f9afd954cef4a1170b3178c852c7ad7819fbae1ddd7e6bc46b
+sha256  b802a5a44f6a3e19beab82caf5270a57698949ee5a12b14593034b263a8efda2
 ```
 
 The binary is not code-signed, so the first launch meets SmartScreen — «Windows protected
@@ -190,4 +190,4 @@ uv run python build.py
 ```
 
 The result is `dist/MirrorWAF.exe` (~19 MB, the stand inside); `--with-browser` adds
-the Camoufox part (~77 MB — that is what the v1.0.0 release ships).
+the Camoufox part (~77 MB — that is what the v1.1.0 release ships).

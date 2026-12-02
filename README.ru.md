@@ -57,11 +57,11 @@
 
 ## Скачать
 
-[**MirrorWAF.exe v1.0.0 — Windows x64**](https://github.com/kizaex/MirrorWAF/releases/download/v1.0.0/MirrorWAF.exe)
-— 80 980 770 байт, один файл, собран с `--with-browser` (браузерная часть внутри).
+[**MirrorWAF.exe v1.1.0 — Windows x64**](https://github.com/kizaex/MirrorWAF/releases/download/v1.1.0/MirrorWAF.exe)
+— 82 761 061 байт, один файл, собран с `--with-browser` (браузерная часть внутри).
 
 ```
-sha256  a470fed5b59489f9afd954cef4a1170b3178c852c7ad7819fbae1ddd7e6bc46b
+sha256  b802a5a44f6a3e19beab82caf5270a57698949ee5a12b14593034b263a8efda2
 ```
 
 Бинарник не подписан, поэтому первый запуск встретит SmartScreen — «Windows защитила ваш
