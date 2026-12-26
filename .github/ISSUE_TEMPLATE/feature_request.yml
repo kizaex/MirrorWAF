@@ -1,0 +1,21 @@
+name: Идея
+description: Чего не хватает или что стоит улучшить
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую проблему решает
+      placeholder: "Что сейчас приходится делать вручную или что не работает"
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Предлагаемое решение
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Что уже пробовал и другие варианты

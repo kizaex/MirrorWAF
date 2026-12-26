@@ -82,7 +82,8 @@ def main(argv: list[str] | None = None) -> int:
         repr(options.get("proxy")),
     )
     check("screen — объект Screen", isinstance(options.get("screen"), Screen), type(options.get("screen")).__name__)
-    check("window = (1920, 1080)", tuple(options.get("window") or ()) == (1920, 1080), repr(options.get("window")))
+    win = tuple(options.get("window") or ())
+    check("window ≤ 1920x1080 (с учётом панели задач)", len(win) == 2 and win[0] == 1920 and 900 <= win[1] <= 1080, repr(win))
     check("таймзона в config", (options.get("config") or {}).get("timezone") == "Europe/Amsterdam", repr(options.get("config")))
     check("viewport не задаётся", "viewport" not in options, "у подменённого окна Playwright работает в no_viewport")
 

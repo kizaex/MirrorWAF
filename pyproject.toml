@@ -1,15 +1,14 @@
 [project]
 name = "mirrorwaf"
-version = "1.1.0"
-description = "MirrorWAF — closed-loop VPN/Proxy traffic audit («Mirror») and isolated anti-detect browser sessions (Xray + Camoufox)"
+version = "1.2.0"
+description = "MirrorWAF — closed-loop VPN/Proxy traffic audit («Mirror»), node reputation scoring and isolated anti-detect browser sessions (Xray + Camoufox)"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.14"
 authors = [{ name = "MirrorWAF Contributors" }]
 keywords = [
     "antidetect",
-    "antidetect-browser",
     "browser-fingerprinting",
     "camoufox",
     "xray",
@@ -17,26 +16,27 @@ keywords = [
     "traffic-audit",
     "waf",
     "webrtc-leak",
-    "timezone-mismatch",
+    "proxy-check",
     "ip-reputation",
     "fraud-score",
-    "proxy-check",
-    "tls-fingerprint",
     "ja4",
+    "vpn",
     "privacy",
-    "windows",
 ]
 classifiers = [
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "Intended Audience :: Information Technology",
     "Intended Audience :: System Administrators",
     "License :: OSI Approved :: MIT License",
     "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
-    "Topic :: Internet :: Proxy Servers",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Security",
-    "Topic :: System :: Networking :: Monitoring",
+    "Topic :: System :: Networking",
 ]
 dependencies = [
     "fastapi>=0.115",
@@ -56,3 +56,35 @@ browser = [
 Homepage = "https://github.com/kizaex/MirrorWAF"
 Releases = "https://github.com/kizaex/MirrorWAF/releases"
 Issues = "https://github.com/kizaex/MirrorWAF/issues"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+    "mypy>=1.11",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 140
+exclude = [".venv", ".runtime", ".tmp_pytest", "dist", "build"]
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82", "B002", "B006", "B018"]
+ignore = []
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+follow_imports = "silent"
+warn_unused_ignores = false
+check_untyped_defs = true
+files = ["mirrorwaf"]
+
+[[tool.mypy.overrides]]
+module = ["mirrorwaf.browser_isolation", "mirrorwaf.bootstrap", "mirrorwaf.geo_persona"]
+disable_error_code = ["assignment", "arg-type", "attr-defined", "call-overload", "return-value", "union-attr"]

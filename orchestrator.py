@@ -18,6 +18,8 @@ import argparse
 import atexit
 import base64
 import colorsys
+import hashlib
+import html
 import inspect
 import ipaddress
 import json
@@ -33,6 +35,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.parse
 import zoneinfo
 import urllib.request
@@ -41,10 +44,10 @@ import zipfile
 import zlib
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 try:
     import httpx
@@ -71,14 +74,49 @@ ROOT = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resol
 BIN_DIR = ROOT / "bin"
 RUNTIME_DIR = ROOT / ".runtime"
 STATE_FILE = RUNTIME_DIR / "state.json"
+HISTORY_FILE = RUNTIME_DIR / "history.jsonl"
+#: Сколько последних прогонов хранить в истории; старые строки обрезаются.
+HISTORY_LIMIT = 500
+#: Коды выхода процесса. Их читают скрипты и CI, поэтому числа зафиксированы и
+#: описаны в --help и README (раздел «Exit codes» / «Коды выхода»).
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+EXIT_DOCTOR_WARN = 3
+EXIT_ALREADY_RUNNING = 4
+EXIT_INTERRUPTED = 130
+EXIT_CODES_HELP = (
+    "коды выхода: 0 — успех; 1 — ошибка или --doctor нашёл FAIL; "
+    "2 — неверные аргументы/конфиг, нет ссылки или узел заблокирован; "
+    "3 — --doctor нашёл только предупреждения; "
+    "4 — уже запущен другой экземпляр или локальный порт занят; "
+    "130 — прервано (Ctrl+C)"
+)
+SHELL_HELP = (
+    "без аргументов в терминале открывается сессия: вставь ссылку в строку «›» "
+    "или набери /help (команды: /mode, /lang, /doctor, /history, /stop, /clear, /quit).\n"
+    "примеры: orchestrator.py --link \"vless://…\" --mode mirror | "
+    "orchestrator.py --link \"https://panel/sub\" --auto --lang en | "
+    "orchestrator.py --doctor --json | orchestrator.py --history 10.\n"
+)
 XRAY_CONFIG = RUNTIME_DIR / "xray-config.json"
 XRAY_LOG = RUNTIME_DIR / "xray.log"
 CRYPT_KEYS = ROOT / "crypt_keys.json"
 BUNDLED_CRYPT_KEYS = BUNDLE_DIR / "crypt_keys.json"
+#: Пользовательский ключ: лежит в .runtime и не попадает в дистрибутив вместе с .exe.
+USER_CRYPT_KEYS = RUNTIME_DIR / "crypt_keys.json"
 
 DEFAULT_PORT = 10808
 DEFAULT_STAND_PORT = 8000
 XRAY_RELEASE = "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-windows-64.zip"
+#: Метаданные релиза: digest ассета в GitHub API — единственный хэш, который нельзя
+#: подменить вместе с самим архивом (он подписан учёткой XTLS).
+XRAY_RELEASE_API = "https://api.github.com/repos/XTLS/Xray-core/releases/latest"
+XRAY_ASSET = "Xray-windows-64.zip"
+#: Явный пин оператора: bin/xray.sha256 (hex или «sha256:<hex>») сильнее автообновления.
+XRAY_PIN_FILE = BIN_DIR / "xray.sha256"
+#: Предел размера архива: защита от ответа-бесконечности и забивания диска.
+XRAY_MAX_BYTES = 256 * 1024 * 1024
 ADSPOWER_API = "http://127.0.0.1:50325"
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 PROXY_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
@@ -372,6 +410,7 @@ TRANSLATIONS: tuple[tuple[str, str], ...] = (
      "[dim]measured: %s min ago (cache kept %s min) · [bold]R[/bold] — refresh[/dim]"),
     # --- строки рентгена ----------------------------------------------------
     ("IP выхода", "Exit IP"),
+    ("узел %s -> выход %s (попытка %s)", "node %s -> exit %s (attempt %s)"),
     ("узел %s -> выход %s", "node %s -> exit %s"),
     ("профиль %s", "profile %s"),
     ("Страна/город", "Country/city"),
@@ -394,12 +433,699 @@ TRANSLATIONS: tuple[tuple[str, str], ...] = (
     ("[dim]выключаю системный прокси[/dim]", "[dim]disabling the system proxy[/dim]"),
     ("[green]настройки Windows возвращены[/green]", "[green]Windows settings restored[/green]"),
     ("[yellow]crypt_keys.json: %s[/yellow] не найден — расшифровать подписку нечем",
-     "[yellow]crypt_keys.json is missing[/yellow] — nothing to decrypt the subscription with"),
+     "[yellow]crypt_keys.json: %s[/yellow] is missing — nothing to decrypt the subscription with"),
     ("[red]не удалось получить подписку: %s[/red]", "[red]could not fetch the subscription: %s[/red]"),
     ("[red]подписка пуста[/red]", "[red]the subscription is empty[/red]"),
     ("[red]в подписке нет ни одного рабочего узла[/red]",
      "[red]the subscription has no working node[/red]"),
     ("неизвестная ошибка", "unknown error"),
+    # --- пробы: строки «Рентгена» ------------------------------------------
+    ("Canvas/Audio шум", "Canvas/Audio noise"),
+    ("Intl / формат локали", "Intl / locale format"),
+    ("JA4 нашего клиента", "JA4 of our client"),
+    ("TCP-стек выхода (p0f)", "Exit TCP stack (p0f)"),
+    ("TLS до Cloudflare", "TLS to Cloudflare"),
+    ("TLS-отпечаток (JA4)", "TLS fingerprint (JA4)"),
+    ("WAF-матрица", "WAF matrix"),
+    ("Автоматизация (webdriver)", "Automation (webdriver)"),
+    ("Нативность API / Lies", "API nativeness / Lies"),
+    ("Репутация IP и спам-базы", "IP reputation and spam lists"),
+    ("Системный прокси", "System proxy"),
+    ("Утечки под нагрузкой", "Leaks under load"),
+    ("Цепочка прокси/DNS", "Proxy/DNS chain"),
+    ("HTTP %s, отклонён защитой%s", "HTTP %s, blocked by protection%s"),
+    ("HTTP %s, прошёл%s", "HTTP %s, passed%s"),
+    ("HTTP %s, отклонён защитой", "HTTP %s, blocked by protection"),
+    ("HTTP %s, прошёл", "HTTP %s, passed"),
+    ("не выполнялась", "not run"),
+    ("нет данных: %s", "no data: %s"),
+    ("нет ответа: %s", "no response: %s"),
+    ("офлайн-режим: в кэше .runtime/ нет репутации для этого выхода",
+     "offline mode: no cached reputation for this exit in .runtime/"),
+    ("провайдеры репутации не ответили", "reputation providers did not answer"),
+    ("%s (или базовый %s)", "%s (or base %s)"),
+    ("%sx%s, целые пиксели", "%sx%s, whole pixels"),
+    ("%sx%s, целые, окно ≤ availHeight", "%sx%s, whole, window ≤ availHeight"),
+    ("Cloudflare / Akamai / CloudFront / Google пускают",
+     "Cloudflare / Akamai / CloudFront / Google let through"),
+    ("Cloudflare edge + туннель, без локальных маркеров",
+     "Cloudflare edge + tunnel, no local markers"),
+    ("Intl согласован с %s", "Intl matches %s"),
+    ("JA4 настоящего Firefox", "real Firefox JA4"),
+    ("UA, таймзона, язык и ядра в Worker = window",
+     "UA, timezone, language and cores in Worker = window"),
+    ("[native code], живые WebRTC и Beacon API", "[native code], live WebRTC and Beacon API"),
+    ("webdriver=false, без следов Playwright/Marionette",
+     "webdriver=false, no Playwright/Marionette traces"),
+    ("выключен, контур изолирован", "off, contour isolated"),
+    ("заголовок = navigator.languages", "header = navigator.languages"),
+    ("заголовок и navigator.languages — один язык",
+     "header and navigator.languages — one language"),
+    ("защищённые сайты пускают", "protected sites let through"),
+    ("к браузеру не относится: подпись Python-клиента",
+     "not about the browser: Python client signature"),
+    ("набор шрифтов = заявленная ОС", "font set = declared OS"),
+    ("набор шрифтов соответствует заявленной ОС", "font set matches the declared OS"),
+    ("отпечаток стабилен: два замера совпали, маскировки нет",
+     "fingerprint stable: two measurements matched, no masking"),
+    ("после N перезагрузок ICE = IP выхода, DNS резолвит выход",
+     "after N reloads ICE = exit IP, DNS resolves via the exit"),
+    ("резолвер выходного узла, провайдер не видит имён",
+     "resolver of the exit node, the ISP does not see hostnames"),
+    ("рендерер = заявленная ОС", "renderer = declared OS"),
+    ("скрыт, равен выходному IP или из его /24", "hidden, equals the exit IP or its /24"),
+    ("≥ 90% (без расхождений по всем слоям)", "≥ 90% (no mismatches across layers)"),
+    # --- вердикты trace ------------------------------------------------------
+    ("Cloudflare loc=%s, гео-сервис %s — разные egress-пути, ориентируйся на гео-сервис",
+     "Cloudflare loc=%s, geo service %s — different egress paths, trust the geo service"),
+    ("Cloudflare видит %s, гео-сервис %s", "Cloudflare sees %s, geo service %s"),
+    ("выход %s (%s, %s)", "exit %s (%s, %s)"),
+    ("выходной IP приватный/локальный — прокси не работает",
+     "exit IP is private/local — the proxy is not working"),
+    ("геоданные не получены: %s", "geo data not received: %s"),
+    ("запрос через прокси не прошёл: %s: %s", "request via proxy failed: %s: %s"),
+    ("согласовано %s", "matched %s"),
+    ("таймзона выхода %s", "exit timezone %s"),
+    ("узел заблокирован Cloudflare (HTTP %s)", "node blocked by Cloudflare (HTTP %s)"),
+    # --- ошибки и сообщения проб ---------------------------------------------
+    ("офлайн-режим: сеть отключена (--offline)", "offline mode: network is off (--offline)"),
+    ("[yellow]%s[/yellow] — данные проб только из кэша .runtime/",
+     "[yellow]%s[/yellow] — probe data comes from the .runtime/ cache only"),
+    ("гео-сервисы через узел: %s", "geo services via the node: %s"),
+    ("офлайн-режим: Xray не найден, скачать его без сети нельзя — укажи --xray",
+     "offline mode: Xray is not found and cannot be downloaded without network — pass --xray"),
+    ("нет ответа Cloudflare через узел", "no Cloudflare response through the node"),
+    ("нет ответа tls.peet.ws", "no response from tls.peet.ws"),
+    ("ответ не JSON", "response is not JSON"),
+    ("httpx недоступен", "httpx is unavailable"),
+    ("SOCKS5: код ошибки %s", "SOCKS5: error code %s"),
+    ("SOCKS5: метод авторизации отклонён", "SOCKS5: auth method rejected"),
+    ("Xray завершился с кодом %s:\n%s", "Xray exited with code %s:\n%s"),
+    ("Xray не открыл порт %s за 20 с", "Xray did not open port %s within 20 s"),
+    ("xray завершился при старте", "xray exited on start"),
+    ("xray не открыл порт", "xray did not open the port"),
+    ("Kill-Switch заблокировал запуск браузера: %s", "Kill-Switch blocked browser launch: %s"),
+    ("Выход пути сессии за пределы base_dir: %s", "Session path escapes base_dir: %s"),
+    ("Небезопасное имя профиля: %s", "Unsafe profile name: %s"),
+    ("Неподдерживаемый протокол Xray: %s", "Unsupported Xray protocol: %s"),
+    ("%s — зарезервированное имя Windows, выбери другое",
+     "%s is a reserved Windows name, choose another"),
+    ("%s. Возьми другой порт: --port/--http-port", "%s. Use another port: --port/--http-port"),
+    ("неизвестные параметры конфига: %s", "unknown config parameters: %s"),
+    ("неизвестные параметры профиля %s: %s", "unknown profile parameters %s: %s"),
+    ("--hwid: пробелы и управляющие символы недопустимы",
+     "--hwid: spaces and control characters are not allowed"),
+    ("--hwid: пустая строка", "--hwid: empty string"),
+    ("--hwid: строка длиннее 128 символов — это не похоже на HWID",
+     "--hwid: the string is longer than 128 characters — that does not look like an HWID"),
+    ("AdsPower не принял API-ключ. Открой AdsPower -> Настройки -> API (Local API), "
+     "скопируй ключ и передай его: uv run python orchestrator.py --adspower-key <ключ>",
+     "AdsPower rejected the API key. Open AdsPower -> Settings -> API (Local API), "
+     "copy the key and pass it: uv run python orchestrator.py --adspower-key <key>"),
+    ("SHA-256 Xray-core не совпал с %s: ожидался %s, получен %s. Архив удалён; "
+     "закрепи верный хэш в bin/xray.sha256 или MIRRORWAF_XRAY_SHA256",
+     "Xray-core SHA-256 does not match %s: expected %s, got %s. The archive was removed; "
+     "pin the right hash in bin/xray.sha256 or MIRRORWAF_XRAY_SHA256"),
+    ("не удалось получить SHA-256 архива Xray-core, скачивание отменено: непроверенное ядро "
+     "видит весь трафик. Задай ожидаемый хэш MIRRORWAF_XRAY_SHA256=<sha256> или положи его в "
+     "bin/xray.sha256; для осознанного обхода выставь MIRRORWAF_XRAY_ALLOW_UNVERIFIED=1",
+     "could not get the Xray-core archive SHA-256, download cancelled: an unverified core sees "
+     "all traffic. Set the expected hash MIRRORWAF_XRAY_SHA256=<sha256> or put it into "
+     "bin/xray.sha256; to bypass deliberately set MIRRORWAF_XRAY_ALLOW_UNVERIFIED=1"),
+    ("архив Xray-core превысил %s МиБ — похоже на подмену ответа",
+     "the Xray-core archive exceeds %s MiB — looks like a tampered response"),
+    ("в архиве не найден xray.exe", "xray.exe not found in the archive"),
+    ("автоскачивание ядра реализовано для Windows x64",
+     "core auto-download is implemented for Windows x64 only"),
+    ("конфиг не найден: %s", "config not found: %s"),
+    ("конфиг должен быть объектом: имя флага -> значение",
+     "config must be an object: flag name -> value"),
+    ("profiles должен быть объектом: имя сценария -> параметры",
+     "profiles must be an object: scenario name -> parameters"),
+    ("неверный padding", "bad padding"),
+    ("нет разделителя padding", "no padding separator"),
+    ("расшифровка не похожа на ссылку", "decrypted text does not look like a link"),
+    ("ожидался AlgorithmIdentifier", "expected AlgorithmIdentifier"),
+    ("ожидался DER INTEGER", "expected DER INTEGER"),
+    ("ожидался OCTET STRING", "expected OCTET STRING"),
+    ("нет crypt_keys.json: положи свой ключ в %s или укажи путь в MIRRORWAF_CRYPT_KEYS",
+     "crypt_keys.json is missing: put your key into %s or set the path in MIRRORWAF_CRYPT_KEYS"),
+    ("Это ссылка формата Happ (happ://crypt3/…), и она не открывается: Happ шифрует подписку "
+     "своим ключом, который лежит внутри приложения, — закрытого ключа Happ у нас нет, а без "
+     "него блок не расшифровать.\nЧто делать: в личном кабинете панели возьми ссылку другого "
+     "формата — %s — и вставь её сюда: откроется так же, как открывалась в Happ.\nЕсли у тебя "
+     "есть закрытый ключ Happ, положи его в crypt_keys.json под любым именем — парсер "
+     "перебирает все ключи файла.",
+     "This is a Happ link (happ://crypt3/…) and it cannot be opened: Happ encrypts the "
+     "subscription with a key inside the app — we have no Happ private key, and without it the "
+     "block cannot be decrypted.\nWhat to do: in the panel's account page take a link in another "
+     "format — %s — and paste it here: it will open just like it did in Happ.\nIf you do have "
+     "a Happ private key, put it into crypt_keys.json under any name — the parser tries every "
+     "key in the file."),
+    ("панель подписки не выдала рабочие серверы (вернулись только служебные сообщения):%s\n"
+     "Подсказка: если превышен лимит устройств (X-HWID) — открой пункт меню [hwid] и возьми "
+     "HWID из Happ / задай свой, либо сбрось устройства в боте подписки.",
+     "the subscription panel returned no working servers (only service messages came back):%s\n"
+     "Hint: if the device limit (X-HWID) is exceeded — open the [hwid] menu item and take the "
+     "HWID from Happ / set your own, or reset devices in the subscription bot."),
+    ("в ответе нет узлов. Если это HWID-панель — проверь, что устройство зарегистрировано, "
+     "и что ссылка не заблокирована по лимиту устройств",
+     "no nodes in the response. If this is an HWID panel — check that the device is registered "
+     "and the link is not blocked by the device limit"),
+    ("в %s нет ссылок подписки", "no subscription links in %s"),
+    ("файл подписок недоступен: %s", "subscription file is unavailable: %s"),
+    ("неизвестный формат ссылки: ожидался vless://, trojan://, vmess://, ss://, "
+     "socks5://[user:pass@]host:port, http://[user:pass@]host:port, https:// подписка "
+     "или v2raytun://crypt/",
+     "unknown link format: expected vless://, trojan://, vmess://, ss://, "
+     "socks5://[user:pass@]host:port, http://[user:pass@]host:port, https:// subscription "
+     "or v2raytun://crypt/"),
+    ("некорректный адрес или порт в ссылке: %s:%s", "invalid host or port in the link: %s:%s"),
+    ("нет свободного HTTP-порта рядом с %s", "no free HTTP port next to %s"),
+    ("порт %s держит %s (pid %s) — это не Xray, его не трогаю. Закрой приложение само "
+     "или укажи другой порт: --port",
+     "port %s is held by %s (pid %s) — that is not Xray, leaving it alone. Close the app "
+     "or pass another port: --port"),
+    ("порты %s–%s заняты — освободи хотя бы один или укажи другой через --port",
+     "ports %s–%s are busy — free at least one or pass another via --port"),
+    ("свободных портов для профилей не осталось", "no free ports left for profiles"),
+    ("профиля %s нет", "profile %s does not exist"),
+    ("пустое имя профиля", "empty profile name"),
+    ("недопустимое имя профиля %s: разрешены буквы, цифры, пробел, точка, дефис и «_»; "
+     "пути, «..», ведущие «.»/«-» и точка на конце запрещены",
+     "invalid profile name %s: letters, digits, space, dot, hyphen and «_» are allowed; "
+     "paths, «..», leading «.»/«-» and a trailing dot are forbidden"),
+    ("не удалось переименовать папку профиля: %s", "could not rename the profile folder: %s"),
+    ("узла №%s нет: в подписке %s", "node #%s does not exist: the subscription has %s"),
+    ("файл cookies %s уже привязан к профилю %s: один файл — один аккаунт, иначе площадки "
+     "свяжут персоны. Возьми отдельный экспорт",
+     "cookies file %s is already bound to profile %s: one file is one account, otherwise "
+     "sites link the personas. Export another one"),
+    ("реестр Happ недоступен на запись (%s): запусти MirrorWAF от того же пользователя, "
+     "что и Happ, без ограничений песочницы",
+     "the Happ registry is not writable (%s): run MirrorWAF as the same user as Happ, "
+     "without sandbox restrictions"),
+    ("реестр Windows недоступен", "the Windows registry is unavailable"),
+    ("реестр недоступен: связка с Happ работает только на Windows",
+     "registry unavailable: Happ linking works on Windows only"),
+    ("не удалось остановить xray (pid %s): нет прав. Запусти терминал от администратора "
+     "или закрой процесс вручную",
+     "could not stop xray (pid %s): access denied. Run the terminal as administrator or "
+     "close the process manually"),
+    ("static/art.bin обрезан: перезапеки tools/bake_art.py",
+     "static/art.bin is truncated: re-bake it with tools/bake_art.py"),
+    ("static/art.bin старого формата: перезапеки tools/bake_art.py",
+     "static/art.bin uses the old format: re-bake it with tools/bake_art.py"),
+    # --- CLI: новые флаги, коды выхода, копирование и история ------------------
+    ("[red]--json работает только вместе с --doctor[/red]",
+     "[red]--json only works together with --doctor[/red]"),
+    ("[green]скопировано в буфер обмена: %s[/green] [dim](%s)[/dim]",
+     "[green]copied to clipboard: %s[/green] [dim](%s)[/dim]"),
+    ("[yellow]буфер обмена недоступен — текст не скопирован[/yellow]",
+     "[yellow]clipboard is unavailable — the text was not copied[/yellow]"),
+    ("коды выхода: 0 — успех; 1 — ошибка или --doctor нашёл FAIL; 2 — неверные "
+     "аргументы/конфиг, нет ссылки или узел заблокирован; 3 — --doctor нашёл только "
+     "предупреждения; 4 — уже запущен другой экземпляр или локальный порт занят; "
+     "130 — прервано (Ctrl+C)",
+     "exit codes: 0 — success; 1 — error or --doctor found FAIL; 2 — bad arguments/config, "
+     "no link or the node is blocked; 3 — --doctor found warnings only; 4 — another instance "
+     "is running or the local port is busy; 130 — interrupted (Ctrl+C)"),
+    ("сравнение: выход %s; смен выхода %s; смен узла %s; критично %s -> %s",
+     "comparison: exit %s; exit switches %s; node switches %s; alert %s -> %s"),
+    ("выход %s -> %s", "exit %s -> %s"),
+    ("страна %s -> %s", "country %s -> %s"),
+    ("colo %s -> %s", "colo %s -> %s"),
+    ("узел %s -> %s", "node %s -> %s"),
+    ("режим %s -> %s", "mode %s -> %s"),
+    ("норма +%s", "ok +%s"),
+    ("норма -%s", "ok -%s"),
+    ("внимание +%s", "warn +%s"),
+    ("внимание -%s", "warn -%s"),
+    ("критично +%s", "alert +%s"),
+    ("критично -%s", "alert -%s"),
+    ("  [yellow]%s[/yellow] — %s", "  [yellow]%s[/yellow] — %s"),
+    ("история проверок", "check history"),
+    ("история проверок (последние %s)", "check history (last %s)"),
+    ("[dim]история пока пуста — прогонов ещё не было[/dim]",
+     "[dim]history is empty — no runs yet[/dim]"),
+    ("таблица отчёта", "report table"),
+    ("Запись в .runtime", "Write to .runtime"),
+    ("Порт SOCKS5", "SOCKS5 port"),
+    ("Стенд", "Stand"),
+    ("порт %s: свободен", "port %s: free"),
+    ("порт %s: занят", "port %s: busy"),
+    ("%s свободен", "%s is free"),
+    ("нет свободного порта", "no free port"),
+    ("не найден: скачается сам или укажи --xray",
+     "not found: it will be downloaded or pass --xray"),
+    ("пакет и бинарник на месте", "package and binary are in place"),
+    ("пакет есть, бинарник не скачан (uv run python -m camoufox fetch)",
+     "package is installed, binary not fetched (uv run python -m camoufox fetch)"),
+    ("пакет не установлен: uv sync --extra browser",
+     "package is not installed: uv sync --extra browser"),
+    ("нет ключей для v2raytun://crypt/ и happ://crypt3/",
+     "no keys for v2raytun://crypt/ and happ://crypt3/"),
+    ("Диагностика MirrorWAF", "MirrorWAF diagnostics"),
+    ("проверка", "check"),
+    ("статус", "status"),
+    ("детали", "details"),
+    ("[yellow]crypt_keys.json лежит в дистрибутиве (%s)[/yellow]: передашь каталог — "
+     "передашь приватный ключ и возможность читать чужие подписки. Перенеси файл в %s",
+     "[yellow]crypt_keys.json is shipped in the distribution (%s)[/yellow]: sharing the "
+     "folder means sharing a private key and the ability to read other people's "
+     "subscriptions. Move the file to %s"),
+    ("статус\tпроверка\tфакт\tожидание", "status\tcheck\tfact\texpected"),
+    ("вердикты:", "verdicts:"),
+    ("сводка: норма %s · внимание %s · критично %s · нет данных %s",
+     "summary: ok %s · warn %s · alert %s · no data %s"),
+    ("MirrorWAF · %s · узел %s", "MirrorWAF · %s · node %s"),
+    ("выход: %s (%s)", "exit: %s (%s)"),
+    ("выход: %s", "exit: %s"),
+    ("когда\tрежим\tузел\tвыход\tнорма/внимание/критично\tизменения",
+     "when\tmode\tnode\texit\tok/warn/alert\tchanges"),
+    ("норма", "ok"),
+    ("внимание", "warn"),
+    ("исправлено", "fixed"),
+    ("нет данных", "no data"),
+    # --- не-Windows: системный прокси (экспериментально) и неподдерживаемые протоколы
+    ("ОС", "OS"),
+    ("не Windows: системный прокси экспериментально — macOS networksetup",
+     "not Windows: system proxy is experimental — macOS networksetup"),
+    ("не Windows: системный прокси экспериментально — GNOME gsettings",
+     "not Windows: system proxy is experimental — GNOME gsettings"),
+    ("не Windows: системный прокси недоступен (нужен macOS networksetup или GNOME gsettings)",
+     "not Windows: system proxy is unavailable (needs macOS networksetup or GNOME gsettings)"),
+    ("[dim]системный прокси: не-Windows и нет networksetup/gsettings — пропускаю[/dim]",
+     "[dim]system proxy: not Windows and no networksetup/gsettings — skipping[/dim]"),
+    ("[green]системный прокси отключён (прежние значения сохранены)[/green]",
+     "[green]system proxy disabled (previous values saved)[/green]"),
+    ("[yellow]не удалось сохранить настройки системного прокси: %s[/yellow]",
+     "[yellow]could not save the system proxy settings: %s[/yellow]"),
+    ("[yellow]не удалось отключить системный прокси: %s[/yellow]",
+     "[yellow]could not disable the system proxy: %s[/yellow]"),
+    ("[bold red]не удалось включить системный прокси:[/bold red] %s",
+     "[bold red]could not enable the system proxy:[/bold red] %s"),
+    ("[green]системный прокси включён[/green] [dim](%s, экспериментально)[/dim]: 127.0.0.1:%s",
+     "[green]system proxy enabled[/green] [dim](%s, experimental)[/dim]: 127.0.0.1:%s"),
+    ("[green]настройки прокси восстановлены[/green]", "[green]proxy settings restored[/green]"),
+    ("[bold red]не удалось восстановить прокси:[/bold red] %s. Верни вручную: Параметры → Сеть и Интернет → Прокси",
+     "[bold red]could not restore the proxy:[/bold red] %s. Restore it manually: Settings → Network & Internet → Proxy"),
+    ("[bold red]не удалось восстановить прокси:[/bold red] %s",
+     "[bold red]could not restore the proxy:[/bold red] %s"),
+    ("протокол %s не поддерживается: MirrorWAF работает на Xray-core, который не поднимает "
+     "hysteria/hysteria2, tuic и sing-box; возьми в подписке узел vless://, trojan://, "
+     "vmess:// или ss://",
+     "protocol %s is not supported: MirrorWAF runs on Xray-core, which cannot bring up "
+     "hysteria/hysteria2, tuic or sing-box; take a vless://, trojan://, vmess:// or ss:// "
+     "node from the subscription"),
+    ("в подписке только неподдерживаемые протоколы (%s): Xray-core не поднимает "
+     "hysteria/hysteria2, tuic и sing-box; нужен узел vless://, trojan://, vmess:// или ss://",
+     "the subscription has only unsupported protocols (%s): Xray-core cannot bring up "
+     "hysteria/hysteria2, tuic or sing-box; a vless://, trojan://, vmess:// or ss:// node "
+     "is needed"),
+    ("[yellow]пропущено узлов неподдерживаемых протоколов: %s[/yellow]",
+     "[yellow]skipped nodes with unsupported protocols: %s[/yellow]"),
+    ("%s — файл ключей не найден", "%s — keys file not found"),
+    ("%s — не читается как JSON: %s", "%s — not readable as JSON: %s"),
+    ("%s — ожидался непустой объект {имя: ключ}",
+     "%s — expected a non-empty {name: key} object"),
+    ("%s — %s: не строка", "%s — %s: not a string"),
+    ("%s — %s: не RSA-ключ в PKCS#8", "%s — %s: not an RSA PKCS#8 key"),
+    ("%s — %s: ключ %s бит, нужен ≥ 2048", "%s — %s: key is %s bits, need ≥ 2048"),
+    ("%s — %s: повреждён закрытый показатель", "%s — %s: corrupted private exponent"),
+    ("%s — %s: дубль ключа %s", "%s — %s: duplicate of key %s"),
+    ("%s — ключей: %s, все RSA PKCS#8 ≥ 2048 бит",
+     "%s — keys: %s, all RSA PKCS#8 ≥ 2048 bits"),
+    # --- интерактивная сессия в стиле Codex CLI (запуск без аргументов)
+    ("[dim]вставь ссылку подписки или набери /help — команды и примеры[/dim]",
+     "[dim]paste a subscription link or type /help — commands and examples[/dim]"),
+    ("команды", "commands"),
+    ("команда", "command"),
+    ("что делает", "what it does"),
+    ("этот список и примеры", "this list and examples"),
+    ("сценарий работы: mirror, browser, isolated, system",
+     "scenario: mirror, browser, isolated, system"),
+    ("язык интерфейса", "interface language"),
+    ("самодиагностика окружения", "environment self-check"),
+    ("последние N прогонов (по умолчанию 20)", "last N runs (20 by default)"),
+    ("остановить фоновый Xray и вернуть прокси", "stop background Xray and restore the proxy"),
+    ("очистить экран", "clear the screen"),
+    ("выход (или Ctrl+D)", "exit (or Ctrl+D)"),
+    ("[dim]сейчас: сценарий %s · язык %s[/dim]", "[dim]now: scenario %s · language %s[/dim]"),
+    ("[dim]ссылку можно вставить прямо в строку «›» и нажать Enter[/dim]",
+     "[dim]paste a link right at the «›» prompt and press Enter[/dim]"),
+    ("[dim]Tab дополняет команду, ↑/↓ — история ввода, Ctrl+D или /quit — выход[/dim]",
+     "[dim]Tab completes commands, ↑/↓ — input history, Ctrl+D or /quit — exit[/dim]"),
+    ("[dim]выход[/dim]", "[dim]bye[/dim]"),
+    ("[dim]Ctrl+D или /quit — выход[/dim]", "[dim]Ctrl+D or /quit — exit[/dim]"),
+    ("[yellow]это не похоже на ссылку — вставь vless://, trojan://, vmess://, ss:// "
+     "или https://, либо набери /help[/yellow]",
+     "[yellow]this does not look like a link — paste vless://, trojan://, vmess://, ss:// "
+     "or https://, or type /help[/yellow]"),
+    ("[yellow]неизвестная команда /%s — набери /help[/yellow]",
+     "[yellow]unknown command /%s — type /help[/yellow]"),
+    ("[yellow]сценарий не найден: %s — доступны: %s[/yellow]",
+     "[yellow]no such scenario: %s — available: %s[/yellow]"),
+    ("[green]сценарий: %s[/green]", "[green]scenario: %s[/green]"),
+    ("[yellow]неизвестный язык: %s — доступны: ru, en[/yellow]",
+     "[yellow]unknown language: %s — available: ru, en[/yellow]"),
+    ("[green]язык: %s[/green]", "[green]language: %s[/green]"),
+    # --- глубокий отчёт, прогон и сообщения рантайма
+    ("[dim]self-fix: автоматических исправлений не потребовалось[/dim]",
+     "[dim]self-fix: no automatic fixes were needed[/dim]"),
+    ("время", "time"),
+    ("правило", "rule"),
+    ("что сделано", "what was done"),
+    ("[dim]весь журнал: %s[/dim]", "[dim]full journal: %s[/dim]"),
+    ("[red]Xray-core скачан без проверки SHA-256[/red] (MIRRORWAF_XRAY_ALLOW_UNVERIFIED=1)",
+     "[red]Xray-core downloaded without SHA-256 verification[/red] (MIRRORWAF_XRAY_ALLOW_UNVERIFIED=1)"),
+    ("[dim]SHA-256 Xray-core совпал с %s[/dim]", "[dim]Xray-core SHA-256 matches %s[/dim]"),
+    ("[dim]crypt-ссылка расшифрована ключом %s[/dim]", "[dim]crypt link decrypted with key %s[/dim]"),
+    ("[yellow]flushdns не выполнен: %s[/yellow]", "[yellow]flushdns failed: %s[/yellow]"),
+    ("[green]системный прокси включён:[/green] %s", "[green]system proxy enabled:[/green] %s"),
+    ("[green]настройки прокси восстановлены[/green] (ProxyEnable=%s, ProxyServer=%s)",
+     "[green]proxy settings restored[/green] (ProxyEnable=%s, ProxyServer=%s)"),
+    ("[dim]--auto: пробую %s (%s)[/dim]", "[dim]--auto: trying %s (%s)[/dim]"),
+    ("[yellow]не запустился: %s: %s[/yellow]", "[yellow]failed to start: %s: %s[/yellow]"),
+    ("[dim]карточки Location и Proxy в тестах отпечатка ждут ответа этих сервисов: если через узел молчит хотя бы один, такая карточка останется в «Collecting Data…». Это маршрут узла, а не отпечаток браузера.[/dim]",
+     "[dim]the Location and Proxy cards in fingerprint tests wait for these services: if at least one is silent through the node, the card stays at «Collecting Data…». This is the node route, not the browser fingerprint.[/dim]"),
+    ("результат", "result"),
+    ("[dim]реестр: pid %s (%s) больше не наш — оставляю как есть[/dim]",
+     "[dim]registry: pid %s (%s) is no longer ours — leaving it as is[/dim]"),
+    ("[red]server.py не найден рядом с оркестратором — стенд поднять нечем.[/red]",
+     "[red]server.py not found next to the orchestrator — cannot start the stand.[/red]"),
+    ("[yellow]на порту %s висит прошлый стенд с другим токеном — поднимаю свой на свободном порту[/yellow]",
+     "[yellow]a previous stand with another token is on port %s — starting ours on a free port[/yellow]"),
+    ("[yellow]туннель стенда: %s[/yellow]", "[yellow]stand tunnel: %s[/yellow]"),
+    ("[red]стенд не занял порт %s — смотри %s[/red]", "[red]stand did not take port %s — see %s[/red]"),
+    ("[green]профиль AdsPower обновлён[/green] (id %s)", "[green]AdsPower profile updated[/green] (id %s)"),
+    ("[green]профиль AdsPower создан[/green] (id %s)", "[green]AdsPower profile created[/green] (id %s)"),
+    ("AdsPower: нужен API-ключ", "AdsPower: API key required"),
+    ("[dim]стенд не запущен — профиль откроется на пустой странице[/dim]",
+     "[dim]stand is not running — the profile will open on a blank page[/dim]"),
+    ("[green]браузер AdsPower запущен[/green] (debug_port %s, puppeteer %s)",
+     "[green]AdsPower browser started[/green] (debug_port %s, puppeteer %s)"),
+    ("[dim]папка профиля %s удалена[/dim]", "[dim]profile folder %s deleted[/dim]"),
+    ("Canvas шум: [bold]%s[/bold] [dim](выкл = 0 флагов Masking detected)[/dim]",
+     "Canvas noise: [bold]%s[/bold] [dim](off = 0 Masking detected flags)[/dim]"),
+    ("Разрешение: [bold]%sx%s[/bold]", "Resolution: [bold]%sx%s[/bold]"),
+    ("ОС платформа: [bold]%s[/bold]", "OS platform: [bold]%s[/bold]"),
+    ("Cookies файл: [bold]%s[/bold] [dim](JSON / Netscape cookies.txt)[/dim]",
+     "Cookies file: [bold]%s[/bold] [dim](JSON / Netscape cookies.txt)[/dim]"),
+    ("Sticky-железо: [bold]%sc · %s[/bold] [dim](перегенерировать)[/dim]",
+     "Sticky hardware: [bold]%sc · %s[/bold] [dim](regenerate)[/dim]"),
+    ("переименовать профиль [dim](папка cookies переедет)[/dim]",
+     "rename profile [dim](cookies folder moves)[/dim]"),
+    ("клонировать настройки [dim](без cookies и истории)[/dim]",
+     "clone settings [dim](without cookies and history)[/dim]"),
+    ("удалить профиль [bold red](необратимо, с cookies)[/bold red]",
+     "delete profile [bold red](irreversible, with cookies)[/bold red]"),
+    ("[dim]%s: %s · порт %s[/dim]", "[dim]%s: %s · port %s[/dim]"),
+    ("1-9, Enter — готово", "1-9, Enter — done"),
+    ("Путь к файлу cookies (пусто — очистить)", "Path to the cookies file (empty — clear)"),
+    ("[red]Файл cookies уже привязан к профилю %s: один файл — один аккаунт, иначе персоны связываются. Возьми отдельный экспорт.[/red]",
+     "[red]Cookies file is already bound to profile %s: one file — one account, otherwise personas get linked. Use a separate export.[/red]"),
+    ("[green]Cookies привязаны к профилю:[/green] %s", "[green]Cookies bound to profile:[/green] %s"),
+    ("[yellow]Файл не найден: %s[/yellow]", "[yellow]File not found: %s[/yellow]"),
+    ("[yellow]нужна цифра 1-9 или Enter[/yellow]", "[yellow]enter a digit 1-9 or press Enter[/yellow]"),
+    ("новый профиль", "new profile"),
+    ("своя папка cookies и свой отпечаток", "own cookies folder and own fingerprint"),
+    ("D номер", "D number"),
+    ("удалить профиль", "delete profile"),
+    ("вместе с cookies и историей", "together with cookies and history"),
+    ("R номер", "R number"),
+    ("переименовать", "rename"),
+    ("папка cookies переезжает", "cookies folder moves"),
+    ("C номер", "C number"),
+    ("клонировать", "clone"),
+    ("настройки без cookies и истории", "settings without cookies and history"),
+    ("без профиля", "no profile"),
+    ("чистый браузер, cookies не сохраняются", "clean browser, cookies are not saved"),
+    ("[bold]профили[/bold]", "[bold]profiles[/bold]"),
+    ("номер профиля, N или D/R/C номер", "profile number, N, or D/R/C number"),
+    ("имя профиля", "profile name"),
+    ("настроить отпечаток сейчас? (y/N)", "configure the fingerprint now? (y/N)"),
+    ("[yellow]нет профиля с таким номером[/yellow]", "[yellow]no profile with that number[/yellow]"),
+    ("удалить профиль %s вместе с cookies? (y/N)", "delete profile %s together with cookies? (y/N)"),
+    ("[green]профиль удалён:[/green] %s", "[green]profile deleted:[/green] %s"),
+    ("новое имя профиля", "new profile name"),
+    ("[green]профиль переименован:[/green] %s", "[green]profile renamed:[/green] %s"),
+    ("имя клона", "clone name"),
+    ("[green]клон создан:[/green] %s — настройки скопированы, cookies и история пустые",
+     "[green]clone created:[/green] %s — settings copied, cookies and history are empty"),
+    ("[yellow]нужен номер из списка, N, D/R/C номер или Enter[/yellow]",
+     "[yellow]enter a list number, N, D/R/C number or press Enter[/yellow]"),
+    ("[yellow]профиль удалён из меню: запуск продолжится без него[/yellow]",
+     "[yellow]profile removed from the menu: the run will continue without it[/yellow]"),
+    ("профиль: [bold]%s[/bold] (%s, порт %s)", "profile: [bold]%s[/bold] (%s, port %s)"),
+    ("[yellow]импорт cookies (%s): %s[/yellow]", "[yellow]cookies import (%s): %s[/yellow]"),
+    ("[yellow]Антидетект-браузер Camoufox ещё не скачан (~90 МБ).[/yellow]",
+     "[yellow]The Camoufox anti-detect browser is not downloaded yet (~90 MB).[/yellow]"),
+    ("Скачать и установить Camoufox автоматически в 1 клик?",
+     "Download and install Camoufox automatically in one click?"),
+    ("браузер", "browser"),
+    ("[cyan]Изолированный Camoufox [%s]:[/cyan] %sx%s (%s), гео %s, таймзона %s, WebRTC: %s",
+     "[cyan]Isolated Camoufox [%s]:[/cyan] %sx%s (%s), geo %s, timezone %s, WebRTC: %s"),
+    ("[dim]изолированный браузер открыт (Job Object: %s PID); закрой окно браузера или нажми Ctrl+C[/dim]",
+     "[dim]isolated browser is open (Job Object: %s PID); close the browser window or press Ctrl+C[/dim]"),
+    ("[green]Ephemeral-сессия уничтожена (затёрто чувствительных БД: %s)[/green]",
+     "[green]Ephemeral session destroyed (sensitive DBs wiped: %s)[/green]"),
+    ("[bold red]изолированный браузер не запустился:[/bold red] %s: %s",
+     "[bold red]isolated browser did not start:[/bold red] %s: %s"),
+    ("[cyan]Geo-Resident Camoufox:[/cyan] экран %sx%s (%s), гео %s, таймзона %s, локали %s, WebRTC: %s",
+     "[cyan]Geo-Resident Camoufox:[/cyan] screen %sx%s (%s), geo %s, timezone %s, locales %s, WebRTC: %s"),
+    ("[dim]импортировано cookies: %s[/dim]", "[dim]cookies imported: %s[/dim]"),
+    ("[dim]браузер открыт — закрой окно браузера или нажми Ctrl+C[/dim]",
+     "[dim]browser is open — close the browser window or press Ctrl+C[/dim]"),
+    ("[bold red]браузер не запустился:[/bold red] %s: %s",
+     "[bold red]browser did not start:[/bold red] %s: %s"),
+    ("[dim]проверь параметры без окна: uv run python smoke_camoufox.py[/dim]",
+     "[dim]check the options headless: uv run python smoke_camoufox.py[/dim]"),
+    ("[dim]стенд %s пока не отвечает через SOCKS (%s), попытка %s/%s, жду %s с[/dim]",
+     "[dim]stand %s does not answer via SOCKS yet (%s), attempt %s/%s, waiting %s s[/dim]"),
+    ("[yellow]Camoufox не установлен — рентген без браузерной части (uv sync --extra browser)[/yellow]",
+     "[yellow]Camoufox is not installed — X-ray without the browser part (uv sync --extra browser)[/yellow]"),
+    ("[red]стенд недоступен через SOCKS5: %s[/red]", "[red]stand is unreachable via SOCKS5: %s[/red]"),
+    ("[yellow]новый trycloudflare-адрес иногда оживает через 5–10 с; подожди и повтори, либо подними стенд заново[/yellow]",
+     "[yellow]a new trycloudflare address sometimes comes alive after 5–10 s; wait and retry, or restart the stand[/yellow]"),
+    ("[red]Camoufox не открыл %s: %s[/red]", "[red]Camoufox did not open %s: %s[/red]"),
+    ("[dim]это DNS или таймаут туннеля: до стенда браузер не дошёл, телеметрии не будет[/dim]",
+     "[dim]this is DNS or a tunnel timeout: the browser did not reach the stand, no telemetry will come[/dim]"),
+    ("[yellow]headless-прогон не удался: %s: %s[/yellow]", "[yellow]headless run failed: %s: %s[/yellow]"),
+    ("[red]стенд не прислал телеметрию за %s с: %s[/red]",
+     "[red]the stand sent no telemetry within %s s: %s[/red]"),
+    ("[dim]страница стенда открылась; подробности — «Стенд» и GET/POST в .runtime/stand.log[/dim]",
+     "[dim]the stand page opened; details are under «Stand» and GET/POST in .runtime/stand.log[/dim]"),
+    ("переключаю на %s...", "switching to %s..."),
+    ("[yellow]Xray не поднялся на %s: %s[/yellow]", "[yellow]Xray did not start on %s: %s[/yellow]"),
+    ("[yellow]%s: выход заблокирован — выберите другой узел[/yellow]",
+     "[yellow]%s: exit blocked — choose another node[/yellow]"),
+    ("[green]узел: %s, выход %s (%s)[/green]", "[green]node: %s, exit %s (%s)[/green]"),
+    ("[dim]профиль %s, прокси socks5://127.0.0.1:%s, таймзона %s, язык %s[/dim]",
+     "[dim]profile %s, proxy socks5://127.0.0.1:%s, timezone %s, language %s[/dim]"),
+    ("[yellow]повторный замер не дал телеметрии (%s: %s)[/yellow]",
+     "[yellow]the re-measurement gave no telemetry (%s: %s)[/yellow]"),
+    ("[green]профиль: %s[/green] — пункт 2 откроет браузер с его папкой cookies и отпечатком",
+     "[green]profile: %s[/green] — option 2 opens the browser with its cookies folder and fingerprint"),
+    ("[yellow]нужен номер узла подписки или P[/yellow]", "[yellow]enter a subscription node number or P[/yellow]"),
+    ("[yellow]%s: выход заблокирован — узел не сменён[/yellow]",
+     "[yellow]%s: exit blocked — node not changed[/yellow]"),
+    ("[yellow]браузерный прогон не дал телеметрии (%s: %s): автопочинке нечего сверять. Проверь стенд, туннель и Camoufox (uv sync --extra browser).[/yellow]",
+     "[yellow]the browser run gave no telemetry (%s: %s): auto-fix has nothing to compare. Check the stand, tunnel and Camoufox (uv sync --extra browser).[/yellow]"),
+    ("[yellow]из клиента не чинится: %s. Это свойство выходного узла (TCP-стек, ASN, отпечаток httpx-пробы) — поможет только другой узел или residential-прокси.[/yellow]",
+     "[yellow]not fixable from the client: %s. This is a property of the exit node (TCP stack, ASN, httpx probe fingerprint) — only another node or a residential proxy will help.[/yellow]"),
+    ("[bold]%s[/bold]   UDP включён, TLS-сниффинг", "[bold]%s[/bold]   UDP enabled, TLS sniffing"),
+    ("[yellow]свободных портов меньше, чем узлов: оценю %s[/yellow]",
+     "[yellow]fewer free ports than nodes: measuring %s[/yellow]"),
+    ("связь", "link"),
+    ("[yellow]в подписке нет чистых выходов: «чисто» ставится только когда риск 0 подтвердили два источника репутации. Для «серых» сайтов нужен residential-прокси.[/yellow]",
+     "[yellow]the subscription has no clean exits: «clean» is set only when risk 0 is confirmed by two reputation sources. «Grey» sites need a residential proxy.[/yellow]"),
+    ("[dim]top-3: %s. %s — %s %s риск %s[/dim]", "[dim]top-3: %s. %s — %s %s risk %s[/dim]"),
+    ("[dim]оценка узлов из кэша: %s шт., замер %s ([bold]--score[/bold] — обновить)[/dim]",
+     "[dim]node scores from cache: %s items, measured %s ([bold]--score[/bold] to refresh)[/dim]"),
+    ("значение", "value"),
+    ("HWID в Happ", "HWID in Happ"),
+    ("[bold]1[/bold] свой HWID, [bold]2[/bold] взять из Happ, [bold]3[/bold] прописать наш в Happ, Enter — назад",
+     "[bold]1[/bold] own HWID, [bold]2[/bold] take from Happ, [bold]3[/bold] write ours into Happ, Enter — back"),
+    ("HWID (как в панели или в Happ: Copy HWID)", "HWID (as in the panel or in Happ: Copy HWID)"),
+    ("[green]HWID сохранён:[/green] %s", "[green]HWID saved:[/green] %s"),
+    ("[yellow]Happ не хранит HWID на диске: открой Happ → подписка → Copy HWID и вставь пунктом 1[/yellow]",
+     "[yellow]Happ does not keep HWID on disk: open Happ → subscription → Copy HWID and paste via option 1[/yellow]"),
+    ("[green]HWID взят из Happ:[/green] %s", "[green]HWID taken from Happ:[/green] %s"),
+    ("[yellow]Happ на диске не найден — прописывать некуда[/yellow]",
+     "[yellow]Happ was not found on disk — nowhere to write it[/yellow]"),
+    ("[yellow]прежнего HWID в Happ не сохранено[/yellow]", "[yellow]no previous HWID was saved in Happ[/yellow]"),
+    ("[green]в Happ возвращён прежний HWID[/green] %s", "[green]previous HWID restored in Happ[/green] %s"),
+    ("[yellow]1, 2, 3, 4 или Enter[/yellow]", "[yellow]1, 2, 3, 4 or Enter[/yellow]"),
+    ("[bold]язык интерфейса / interface language[/bold]", "[bold]interface language[/bold]"),
+    ("components — компоненты", "components"),
+    ("статус и докачка Xray/Camoufox в 1 клик", "status and one-click download of Xray/Camoufox"),
+    ("hwid — HWID для VPN-подписки", "hwid — HWID for the VPN subscription"),
+    ("идентификатор X-HWID, который уходит в VLESS-подписку / Happ",
+     "the X-HWID identifier sent in the VLESS subscription / Happ"),
+    ("[dim]из state.json убрана полная ссылка подписки: осталась маска[/dim]",
+     "[dim]the full subscription link was removed from state.json: only a mask remains[/dim]"),
+    ("[dim]полная ссылка не сохраняется: в state.json осталась маска без UUID/токена. Повтор без вставки — MIRRORWAF_STORE_SUBSCRIPTION=1[/dim]",
+     "[dim]the full link is not stored: state.json keeps a mask without UUID/token. Reuse without pasting — MIRRORWAF_STORE_SUBSCRIPTION=1[/dim]"),
+    ("[yellow]последняя ссылка хранится открытым текстом:[/yellow] %s (сохранена %s)",
+     "[yellow]the last link is stored in plain text:[/yellow] %s (saved %s)"),
+    ("Ссылка [dim](Enter — взять последнюю)[/dim]", "Link [dim](Enter — use the last one)[/dim]"),
+    ("[dim]беру последнюю сохранённую ссылку[/dim]", "[dim]using the last saved link[/dim]"),
+    ("[dim]последняя ссылка скрыта (%s, %s) — UUID и токен в state.json не пишутся, вставь ссылку заново[/dim]",
+     "[dim]the last link is hidden (%s, %s) — UUID and token are not written to state.json, paste the link again[/dim]"),
+    ("Вставь ссылку (vless/trojan/vmess/ss/socks5/http-прокси, https:// подписка, v2raytun://crypt/...)",
+     "Paste a link (vless/trojan/vmess/ss/socks5/http proxy, https:// subscription, v2raytun://crypt/...)"),
+    ("[red]ссылки нет, а консоль не интерактивна.[/red] Передай её аргументом: orchestrator.py --link <ссылка>",
+     "[red]no link given and the console is not interactive.[/red] Pass it as an argument: orchestrator.py --link <link>"),
+    ("[dim]Happ стоит на этой машине: HWID можно взять из него или прописать наш в Happ — пункт %s меню[/dim]",
+     "[dim]Happ is installed on this machine: HWID can be taken from it or ours written into Happ — menu option %s[/dim]"),
+    ("[green]снято по реестру: %s[/green]", "[green]taken from the registry: %s[/green]"),
+    ("[bold red]уже работает другой MirrorWAF[/bold red] — закрой его окно. Блокировка снимается сама, когда тот процесс завершится",
+     "[bold red]another MirrorWAF is already running[/bold red] — close its window. The lock is released automatically when that process exits"),
+    ("[yellow]зачистка процессов прошлого запуска: %s[/yellow]", "[yellow]cleaning up processes from the previous run: %s[/yellow]"),
+    ("[dim]X-HWID перезаписан: %s — сохранён в %s[/dim]", "[dim]X-HWID overwritten: %s — saved to %s[/dim]"),
+    ("[dim]оценка узлов: IP, ASN, флаги хостинга, fraud score и WAF[/dim]",
+     "[dim]node scoring: IP, ASN, hosting flags, fraud score and WAF[/dim]"),
+    ("[bold red]ни один узел не прошёл замер (нет выхода в сеть)[/bold red]",
+     "[bold red]no node passed the measurement (no network exit)[/bold red]"),
+    ("[dim]чистых выходов нет — беру с наименьшим риском[/dim]",
+     "[dim]no clean exits — taking the lowest risk[/dim]"),
+    ("[dim]режим --auto: перебираю узлы, пока не найду живой[/dim]",
+     "[dim]--auto mode: trying nodes until a live one is found[/dim]"),
+    ("[bold red]--auto: живых узлов не найдено[/bold red]", "[bold red]--auto: no live nodes found[/bold red]"),
+    ("выбран: [bold]%s[/bold] (%s)", "selected: [bold]%s[/bold] (%s)"),
+    ("[dim]весь трафик Windows пойдёт через Xray; настройки вернутся при выходе[/dim]",
+     "[dim]all Windows traffic will go through Xray; settings will be restored on exit[/dim]"),
+    ("[bold red]узел заблокирован — выбери другой[/bold red]", "[bold red]node is blocked — choose another[/bold red]"),
+    ("поднимаю стенд и туннель...", "starting the stand and tunnel..."),
+    ("[yellow]внешний адрес стенда не получен — повторяю попытку[/yellow]",
+     "[yellow]the stand public address was not obtained — retrying[/yellow]"),
+    ("повторяю туннель...", "retrying the tunnel..."),
+    ("[green]стенд поднят и связан с контуром[/green]", "[green]stand is up and linked to the contour[/green]"),
+    ("[yellow]внешний адрес стенда не получен — проверь tunnel в server.py[/yellow]",
+     "[yellow]the stand public address was not obtained — check tunnel in server.py[/yellow]"),
+    ("замкнутый прогон: headless-браузер через VPN-петлю...",
+     "closed-loop run: headless browser through the VPN loop..."),
+    ("[yellow]«Зеркало» без внешнего адреса стенда: рентген не собрать, проверь tunnel в server.py[/yellow]",
+     "[yellow]«Mirror» without a public stand address: cannot collect the X-ray, check tunnel in server.py[/yellow]"),
+    ("Enter — остановить Xray и восстановить прокси", "Enter — stop Xray and restore the proxy"),
+    ("[dim]Xray остановлен[/dim]", "[dim]Xray stopped[/dim]"),
+    ("[red]отчёт не сохранён: %s[/red]", "[red]report not saved: %s[/red]"),
+    ("[green]отчёт сохранён:[/green] %s", "[green]report saved:[/green] %s"),
+    ("[yellow]история не записана: %s[/yellow]", "[yellow]history not recorded: %s[/yellow]"),
+    ("когда", "when"),
+    ("режим", "mode"),
+    ("норма/внимание/критично", "ok/warn/alert"),
+    ("системный прокси", "system proxy"),
+    ("оценка узлов", "node scoring"),
+    ("отчёт JSON", "JSON report"),
+    ("отчёт HTML", "HTML report"),
+    ("[yellow]номер узла вне таблицы — при запуске будет ошибка[/yellow]",
+     "[yellow]node number is outside the table — startup will fail[/yellow]"),
+    ("[red]стенд в сборке недоступен: %s: %s[/red]", "[red]stand is unavailable in the build: %s: %s[/red]"),
+    ("[bold]Enter[/bold] — закрыть, [bold]1–%s[/bold] — новый прогон",
+     "[bold]Enter[/bold] — close, [bold]1–%s[/bold] — new run"),
+    ("[dim]--link игнорируется: ссылки берутся из --subs-file[/dim]",
+     "[dim]--link is ignored: links come from --subs-file[/dim]"),
+    ("\n[bold]подписка %s/%s[/bold] [dim]%s[/dim]",
+     "\n[bold]subscription %s/%s[/bold] [dim]%s[/dim]"),
+    ("\n[yellow]прервано[/yellow]", "\n[yellow]interrupted[/yellow]"),
+    ("[red]конфиг: --scenario используется только вместе с --config[/red]",
+     "[red]config: --scenario is used only together with --config[/red]"),
+    ("[red]конфиг: %s[/red]", "[red]config: %s[/red]"),
+    # --- зеркало: аудит изоляции, компоненты и пробы (mirrorwaf)
+    ("Аудит изоляции браузера — %s/100 (OK)", "Browser isolation audit — %s/100 (OK)"),
+    ("Аудит изоляции браузера — %s/100 (БЛОК)", "Browser isolation audit — %s/100 (BLOCKED)"),
+    ("[yellow]ПРЕДУПР.[/yellow]", "[yellow]WARN[/yellow]"),
+    ("[bold red]ОШИБКА[/bold red]", "[bold red]ERROR[/bold red]"),
+    ("БЛОК", "BLOCKED"),
+    ("Компоненты MirrorWAF", "MirrorWAF components"),
+    ("Компонент", "Component"),
+    ("Статус", "Status"),
+    ("Назначение", "Purpose"),
+    ("[green]ГОТОВ[/green]", "[green]READY[/green]"),
+    ("[yellow]НЕ СКАЧАН[/yellow]", "[yellow]NOT DOWNLOADED[/yellow]"),
+    ("[dim]авто при стенде[/dim]", "[dim]auto with the stand[/dim]"),
+    ("Туннель VLESS / SOCKS5", "VLESS / SOCKS5 tunnel"),
+    ("Туннель для режима «Зеркало»", "Tunnel for the «Mirror» mode"),
+    ("Изолированный антидетект-браузер (~90 МБ)", "Isolated anti-detect browser (~90 MB)"),
+    ("[cyan]Устанавливаю модуль Camoufox (Python 3.12 с готовыми wheel-пакетами)...[/cyan]",
+     "[cyan]Installing the Camoufox module (Python 3.12 with ready wheels)...[/cyan]"),
+    ("[cyan]Скачиваю движок браузера Camoufox (~90 МБ)...[/cyan]",
+     "[cyan]Downloading the Camoufox browser engine (~90 MB)...[/cyan]"),
+    ("[bold red]Ошибка загрузки движка Camoufox.[/bold red]",
+     "[bold red]Failed to download the Camoufox engine.[/bold red]"),
+    ("[bold red]Не удалось установить пакет camoufox.[/bold red]",
+     "[bold red]Failed to install the camoufox package.[/bold red]"),
+    ("[bold green]Camoufox готов к работе![/bold green]", "[bold green]Camoufox is ready![/bold green]"),
+    ("[green]Все компоненты уже установлены.[/green]", "[green]All components are already installed.[/green]"),
+    ("Скачать недостающие компоненты автоматически сейчас?",
+     "Download the missing components automatically now?"),
+    ("[green]Xray Core установлен.[/green]", "[green]Xray Core installed.[/green]"),
+    ("[red]Не удалось скачать Xray: %s[/red]", "[red]Failed to download Xray: %s[/red]"),
+    ("SOCKS5 %s:%s подтверждён", "SOCKS5 %s:%s confirmed"),
+    ("SOCKS5 %s:%s не отвечает — риск утечки реального IP",
+     "SOCKS5 %s:%s does not answer — risk of real IP leak"),
+    ("DNS идёт строго через SOCKS5, DoH отключён", "DNS goes strictly through SOCKS5, DoH is off"),
+    ("Возможна утечка DNS мимо туннеля", "DNS may leak outside the tunnel"),
+    ("WebRTC вырезан (--paranoid)", "WebRTC removed (--paranoid)"),
+    ("WebRTC C++ спуфинг (LAN/host заблокированы, API живой)",
+     "WebRTC C++ spoofing (LAN/host blocked, API alive)"),
+    ("WebRTC открыт без защиты — возможна утечка локального/внешнего IP",
+     "WebRTC is open without protection — local/public IP may leak"),
+    ("Список исключений прокси пуст", "Proxy bypass list is empty"),
+    ("Есть исключения no_proxies_on — часть трафика может идти напрямую",
+     "no_proxies_on exceptions exist — some traffic may go direct"),
+    ("Телеметрия Mozilla и captive portal отключены", "Mozilla telemetry and captive portal are off"),
+    ("Фоновая телеметрия Firefox не отключена полностью", "Firefox background telemetry is not fully disabled"),
+    ("Окружение очищено от прокси-переменных и реальных путей профиля хоста",
+     "Environment cleaned of proxy variables and real host profile paths"),
+    ("В окружении остались переменные: %s", "Environment still has variables: %s"),
+    ("Включён Total Cookie Protection (dFPI — как в стоковом Firefox)",
+     "Total Cookie Protection is on (dFPI — like stock Firefox)"),
+    ("Total Cookie Protection не активен", "Total Cookie Protection is not active"),
+    ("Параноидальный режим (--paranoid)", "Paranoid mode (--paranoid)"),
+    ("Антифрод-чистота: WebRTC/Beacon/Gamepad/Geo без аномалий",
+     "Anti-fraud cleanliness: WebRTC/Beacon/Gamepad/Geo without anomalies"),
+    ("Несогласованные флаги приватности/антифрода", "Inconsistent privacy/anti-fraud flags"),
+    ("пропущено %s из %s, блокируют: %s", "passed %s of %s, blocked by: %s"),
+    ("пропущено %s из %s", "passed %s of %s"),
+    ("таймаут", "timeout"),
+    ("хостинг/датацентр", "hosting/datacenter"),
+    ("прокси/VPN", "proxy/VPN"),
+    ("абуз", "abuse"),
+    ("спам-базы (%s)", "spam lists (%s)"),
+    ("SOCKS5: метод авторизации отклонён", "SOCKS5: authentication method rejected"),
+    ("SOCKS5: соединение закрыто до конца ответа", "SOCKS5: connection closed before the reply ended"),
+    ("SOCKS5: неверная версия ответа %s", "SOCKS5: bad reply version %s"),
+    ("SOCKS5: код ошибки %s", "SOCKS5: error code %s"),
+    ("SOCKS5: неизвестный тип адреса %s", "SOCKS5: unknown address type %s"),
+    ("SOCKS5: имя хоста длиннее 255 байт", "SOCKS5: hostname is longer than 255 bytes"),
+    ("Некорректный ответ SOCKS5: %s", "Bad SOCKS5 reply: %s"),
+    ("SOCKS5 отклонил метод авторизации NO_AUTH", "SOCKS5 rejected the NO_AUTH method"),
+    ("SOCKS5 %s:%s активен", "SOCKS5 %s:%s is active"),
+    ("SOCKS5 %s:%s недоступен: %s", "SOCKS5 %s:%s is unreachable: %s"),
+    ("Небезопасное имя профиля: %s", "Unsafe profile name: %s"),
+    ("Выход пути сессии за пределы base_dir: %s", "Session path escapes base_dir: %s"),
+    ("Kill-Switch заблокировал запуск браузера: %s", "Kill-Switch blocked the browser launch: %s"),
+    ("Неподдерживаемый протокол Xray: %s", "Unsupported Xray protocol: %s"),
+    ("проба вернула не ProbeResult", "probe did not return a ProbeResult"),
+    ("неизвестный статус пробы: %s", "unknown probe status: %s"),
+    ("системный прокси на этой ОС недоступен: нужен macOS (networksetup) или GNOME (gsettings); запусти без --system-proxy",
+     "system proxy is unavailable on this OS: macOS (networksetup) or GNOME (gsettings) is required; run without --system-proxy"),
+    ("системный прокси на этой ОС недоступен: нужен macOS (networksetup) или GNOME (gsettings)",
+     "system proxy is unavailable on this OS: macOS (networksetup) or GNOME (gsettings) is required"),
+    ("снимок системного прокси не от этой ОС", "system proxy snapshot is from another OS"),
+    ("Ключ AdsPower не найден.\n\nAdsPower -> Настройки -> API (Local API) -> скопируй ключ, затем запусти:\n"
+     "  uv run python orchestrator.py --adspower-key <ключ>\n\n"
+     "Ключ запоминается в .runtime/state.json и больше не понадобится.",
+     "AdsPower key not found.\n\nAdsPower -> Settings -> API (Local API) -> copy the key, then run:\n"
+     "  uv run python orchestrator.py --adspower-key <key>\n\n"
+     "The key is stored in .runtime/state.json and will not be asked again."),
+    ("[yellow]Антидетект-браузер не установлен.[/yellow]\n\n  uv sync --extra browser\n"
+     "  uv run python -m camoufox fetch",
+     "[yellow]The anti-detect browser is not installed.[/yellow]\n\n  uv sync --extra browser\n"
+     "  uv run python -m camoufox fetch"),
 )
 
 _MARKUP_RE = re.compile(r"\[/?[a-zA-Z][^\]]*\]")
@@ -498,6 +1224,15 @@ def _localize_object(item: Any) -> Any:
     return item
 
 
+for _stream in (sys.stdout, sys.stderr):
+    if not _stream.isatty():
+        # Перенаправленный вывод на Windows кодируется cp1251/cp866, и Rich
+        # падает на «≥» и других Unicode-символах. Пишем в файл/пайп как UTF-8.
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+        except (AttributeError, ValueError, OSError):
+            pass
+
 console = LocalizedConsole()
 
 _CURRENT_XRAY: subprocess.Popen | None = None
@@ -514,9 +1249,20 @@ def load_state() -> dict[str, Any]:
         return {}
 
 
+def harden_secret_file(path: Path) -> None:
+    """Закрывает файл с секретами от других пользователей (на POSIX — режим 0600)."""
+    if os.name == "nt":
+        return
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+
+
 def save_state(state: dict[str, Any]) -> None:
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    harden_secret_file(STATE_FILE)
 
 
 def apply_hwid(value: str) -> str:
@@ -751,7 +1497,6 @@ def repair_state() -> None:
         return
     try:
         json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        return
     except (OSError, ValueError) as exc:
         backup = STATE_FILE.with_suffix(".json.bad")
         try:
@@ -763,6 +1508,8 @@ def repair_state() -> None:
             "Битый state.json отложен",
             f"{type(exc).__name__}: файл сохранён как .runtime/{backup.name}",
         )
+        return
+    scrub_stored_link()
 
 
 def recover_stale_proxy(port: int = DEFAULT_PORT) -> None:
@@ -801,12 +1548,99 @@ def find_xray(explicit: str | None = None) -> Path | None:
     candidates += [
         BIN_DIR / "xray" / "xray.exe",
         BIN_DIR / "xray.exe",
-        Path(r"D:\v2rayN-windows-64\bin\xray\xray.exe"),
     ]
     for path in candidates:
         if path.is_file():
             return path.resolve()
     return None
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _normalize_sha256(value: str) -> str | None:
+    """Достаёт 64 hex из «sha256:…», «SHA2-256= …» или «<hex>  файл»."""
+    match = re.search(r"\b[0-9a-fA-F]{64}\b", value or "")
+    return match.group(0).lower() if match else None
+
+
+def _pinned_xray_digest() -> tuple[str, str] | None:
+    """Явный хэш оператора: MIRRORWAF_XRAY_SHA256 или bin/xray.sha256."""
+    expected = _normalize_sha256(os.getenv("MIRRORWAF_XRAY_SHA256", ""))
+    if expected:
+        return expected, "MIRRORWAF_XRAY_SHA256"
+    try:
+        lines = XRAY_PIN_FILE.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        expected = _normalize_sha256(line)
+        if expected:
+            return expected, str(XRAY_PIN_FILE)
+    return None
+
+
+def _release_xray_digest() -> tuple[str, str] | None:
+    """Официальный хэш: digest ассета из GitHub API, иначе .dgst рядом с архивом."""
+    headers = {"User-Agent": "MirrorWAF/1.0"}
+    try:
+        request = urllib.request.Request(XRAY_RELEASE_API, headers=headers)
+        with urllib.request.urlopen(request, timeout=20) as response:
+            release = json.loads(response.read().decode("utf-8"))
+        for asset in release.get("assets") or []:
+            if asset.get("name") != XRAY_ASSET:
+                continue
+            expected = _normalize_sha256(str(asset.get("digest") or ""))
+            if expected:
+                return expected, "GitHub API"
+            dgst_url = f"{asset.get('browser_download_url') or ''}.dgst"
+            try:
+                with urllib.request.urlopen(urllib.request.Request(dgst_url, headers=headers), timeout=20) as dgst:
+                    for line in dgst.read().decode("utf-8", "replace").splitlines():
+                        if "SHA256" in line.replace("-", "").upper():
+                            expected = _normalize_sha256(line)
+                            if expected:
+                                return expected, "release .dgst"
+            except OSError:
+                continue
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def verify_xray_archive(path: Path) -> None:
+    """Сверяет SHA-256 архива с пином/официальным хэшем.
+
+    Fail-closed: без хэша архив удаляется, потому что подменённое ядро получает
+    весь трафик пользователя. Осознанный обход — MIRRORWAF_XRAY_ALLOW_UNVERIFIED=1
+    (для офлайн-стендов, где хэш неоткуда взять).
+    """
+    pinned = _pinned_xray_digest()
+    expected, source = pinned or _release_xray_digest() or (None, "")
+    if not expected:
+        if os.getenv("MIRRORWAF_XRAY_ALLOW_UNVERIFIED") == "1":
+            console.print("[red]Xray-core скачан без проверки SHA-256[/red] (MIRRORWAF_XRAY_ALLOW_UNVERIFIED=1)")
+            return
+        path.unlink(missing_ok=True)
+        raise RuntimeError(
+            "не удалось получить SHA-256 архива Xray-core, скачивание отменено: "
+            "непроверенное ядро видит весь трафик. Задай ожидаемый хэш "
+            "MIRRORWAF_XRAY_SHA256=<sha256> или положи его в bin/xray.sha256; "
+            "для осознанного обхода выставь MIRRORWAF_XRAY_ALLOW_UNVERIFIED=1"
+        )
+    actual = _sha256_file(path)
+    if actual != expected:
+        path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"SHA-256 Xray-core не совпал с {source}: ожидался {expected}, получен {actual}. "
+            "Архив удалён; закрепи верный хэш в bin/xray.sha256 или MIRRORWAF_XRAY_SHA256"
+        )
+    console.print(f"[dim]SHA-256 Xray-core совпал с {source}[/dim]")
 
 
 def download_xray() -> Path:
@@ -823,7 +1657,22 @@ def download_xray() -> Path:
         with urllib.request.urlopen(
             urllib.request.Request(XRAY_RELEASE, headers={"User-Agent": "MirrorWAF/1.0"}), timeout=120
         ) as response, open(zip_path, "wb") as fh:
-            shutil.copyfileobj(response, fh)
+            downloaded = 0
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                downloaded += len(chunk)
+                if downloaded > XRAY_MAX_BYTES:
+                    fh.close()
+                    zip_path.unlink(missing_ok=True)
+                    raise RuntimeError(
+                        f"архив Xray-core превысил {XRAY_MAX_BYTES // (1024 * 1024)} МиБ — "
+                        "похоже на подмену ответа"
+                    )
+                fh.write(chunk)
+        progress.update(task, description="проверяю SHA-256...")
+        verify_xray_archive(zip_path)
         progress.update(task, description="распаковываю...")
         with zipfile.ZipFile(zip_path) as archive:
             for member in archive.namelist():
@@ -843,105 +1692,29 @@ def ensure_xray(explicit: str | None = None) -> Path:
     if found:
         console.print(f"[dim]ядро: {found}[/dim]")
         return found
+    if is_offline():
+        raise RuntimeError("офлайн-режим: Xray не найден, скачать его без сети нельзя — укажи --xray")
     console.print("[yellow]ядро Xray не найдено — скачиваю релиз с GitHub[/yellow]")
     return download_xray()
 
 
 # --------------------------------------------------------------------------
-# узлы и парсинг ссылок
+# узлы и парсинг ссылок (VLESS, Trojan, VMess, SS, прямые SOCKS5/HTTP)
 # --------------------------------------------------------------------------
 
-@dataclass
-class Node:
-    remark: str
-    address: str
-    port: int
-    uuid: str
-    protocol: str = "vless"
-    flow: str = ""
-    security: str = ""
-    sni: str = ""
-    fingerprint: str = ""
-    public_key: str = ""
-    short_id: str = ""
-    network: str = "tcp"
-    latency_ms: int | None = None
-
-    def internet_address(self) -> str:
-        return f"{self.address}:{self.port}"
-
-
-def b64_any(text: str) -> bytes:
-    cleaned = re.sub(r"\s+", "", text).replace("-", "+").replace("_", "/")
-    cleaned += "=" * (-len(cleaned) % 4)
-    return base64.b64decode(cleaned)
-
-
-def parse_vless(uri: str) -> Node | None:
-    if not uri.lower().startswith("vless://"):
-        return None
-    parsed = urllib.parse.urlsplit(uri)
-    query = urllib.parse.parse_qs(parsed.query)
-    host = parsed.hostname or ""
-    remark = urllib.parse.unquote(parsed.fragment) or host
-    get = lambda key: (query.get(key) or [""])[0]
-    return Node(
-        remark=remark,
-        address=host,
-        port=parsed.port or 443,
-        uuid=parsed.username or "",
-        flow=get("flow"),
-        security=get("security") or "none",
-        sni=get("sni") or get("peer") or host,
-        fingerprint=get("fp"),
-        public_key=get("pbk"),
-        short_id=get("sid"),
-        network=get("type") or "tcp",
-    )
-
-
-def node_from_outbound(item: dict[str, Any]) -> Node | None:
-    """Узел из конфига Xray (protocol) или sing-box (type)."""
-    kind = (item.get("protocol") or item.get("type") or "").lower()
-    if kind != "vless":
-        return None
-
-    if "settings" in item:  # формат Xray
-        vnext = (item["settings"].get("vnext") or [{}])[0]
-        user = (vnext.get("users") or [{}])[0]
-        stream = item.get("streamSettings") or {}
-        reality = stream.get("realitySettings") or {}
-        tls = stream.get("tlsSettings") or {}
-        return Node(
-            remark="",
-            address=vnext.get("address", ""),
-            port=int(vnext.get("port") or 443),
-            uuid=user.get("id", ""),
-            flow=user.get("flow") or "",
-            security=stream.get("security") or "none",
-            sni=reality.get("serverName") or tls.get("serverName") or "",
-            fingerprint=reality.get("fingerprint") or (tls.get("settings") or {}).get("fingerprint", ""),
-            public_key=reality.get("publicKey", ""),
-            short_id=reality.get("shortId", "") or "",
-            network=stream.get("network") or "tcp",
-        )
-
-    tls = item.get("tls") or {}
-    reality = tls.get("reality") or {}
-    utls = tls.get("utls") or {}
-    return Node(  # формат sing-box
-        remark="",
-        address=item.get("server", ""),
-        port=int(item.get("server_port") or 443),
-        uuid=item.get("uuid", ""),
-        flow=item.get("flow") or "",
-        security="reality" if reality.get("enabled") else ("tls" if tls.get("enabled") else "none"),
-        sni=tls.get("server_name") or "",
-        fingerprint=utls.get("fingerprint", ""),
-        public_key=reality.get("public_key", ""),
-        short_id=reality.get("short_id", "") or "",
-        network=(item.get("transport") or {}).get("type") or "tcp",
-    )
+from mirrorwaf import system_proxy as nonwin_proxy
+from mirrorwaf.probes import http as probe_http
+from mirrorwaf.proxy_parser import (
+    ProxyNode as Node,
+    b64_decode_any as b64_any,
+    build_xray_config_ex,
+    is_direct_proxy_uri,
+    node_from_outbound_dict as node_from_outbound,
+    parse_proxy_uri,
+    parse_vless_uri as parse_vless,
+    unsupported_outbound_type,
+    unsupported_protocol,
+)
 
 
 def nodes_from_json_config(payload: Any) -> list[Node]:
@@ -956,19 +1729,74 @@ def nodes_from_json_config(payload: Any) -> list[Node]:
                 continue
             node = node_from_outbound(outbound)
             if node and node.address:
-                node.remark = remark or node.address
+                node.remark = remark or node.remark or node.address
                 result.append(node)
     return result
 
 
-def parse_links_text(text: str) -> list[Node]:
+def parse_links_text_ex(text: str) -> tuple[list[Node], dict[str, int]]:
+    """Строки подписки -> (узлы, счётчик неподдерживаемых протоколов по именам)."""
     nodes: list[Node] = []
+    skipped: dict[str, int] = {}
     for line in text.splitlines():
         line = line.strip()
-        node = parse_vless(line)
+        node = parse_proxy_uri(line)
         if node:
             nodes.append(node)
-    return nodes
+            continue
+        proto = unsupported_protocol(line)
+        if proto:
+            skipped[proto] = skipped.get(proto, 0) + 1
+    return nodes, skipped
+
+
+def parse_links_text(text: str) -> list[Node]:
+    return parse_links_text_ex(text)[0]
+
+
+def unsupported_in_json(payload: Any) -> dict[str, int]:
+    """Сколько outbound-ов вне Xray-core (hysteria2, tuic, ...) в JSON-конфиге."""
+    configs = payload if isinstance(payload, list) else [payload]
+    counts: dict[str, int] = {}
+    for cfg in configs:
+        if not isinstance(cfg, dict):
+            continue
+        for outbound in cfg.get("outbounds") or []:
+            if not isinstance(outbound, dict):
+                continue
+            kind = unsupported_outbound_type(outbound)
+            if kind:
+                counts[kind] = counts.get(kind, 0) + 1
+    return counts
+
+
+def unsupported_in_body(body: bytes) -> dict[str, int]:
+    """Ищет в ответе подписки (текст, JSON или base64) узлы протоколов вне Xray-core."""
+    text = body.decode("utf-8", "replace").strip()
+    if not text:
+        return {}
+    if text[0] in "[{":
+        try:
+            return unsupported_in_json(json.loads(text))
+        except ValueError:
+            pass
+    skipped = parse_links_text_ex(text)[1]
+    if skipped:
+        return skipped
+    try:
+        decoded = b64_any(text).decode("utf-8", "replace")
+    except ValueError:
+        return {}
+    if decoded.lstrip().startswith(("[", "{")):
+        try:
+            return unsupported_in_json(json.loads(decoded))
+        except ValueError:
+            return {}
+    return parse_links_text_ex(decoded)[1]
+
+
+def format_unsupported(counts: dict[str, int]) -> str:
+    return ", ".join(f"{name}: {count}" for name, count in sorted(counts.items()))
 
 
 def parse_subscription_body(body: bytes) -> list[Node]:
@@ -1045,11 +1873,32 @@ CRYPT_HINT = (
 )
 
 
+_CRYPT_KEYS_WARNED = False
+
+
 def crypt_keys_file() -> Path | None:
-    """Ключи ищутся рядом с .exe, затем в бандле: сборка кладёт их внутрь."""
-    for candidate in (CRYPT_KEYS, BUNDLED_CRYPT_KEYS):
-        if candidate.is_file():
-            return candidate
+    """Ключи: MIRRORWAF_CRYPT_KEYS или .runtime/crypt_keys.json.
+
+    Старые пути (рядом с .exe и в бандле) поддерживаются только для совместимости:
+    ключ, розданный вместе с программой, позволяет расшифровать чужую подписку,
+    поэтому такой файл нужно перенести в .runtime и не передавать с дистрибутивом.
+    """
+    global _CRYPT_KEYS_WARNED
+    candidates: list[Path] = []
+    if os.getenv("MIRRORWAF_CRYPT_KEYS"):
+        candidates.append(Path(os.environ["MIRRORWAF_CRYPT_KEYS"]).expanduser())
+    candidates += [USER_CRYPT_KEYS, CRYPT_KEYS, BUNDLED_CRYPT_KEYS]
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        if candidate in (CRYPT_KEYS, BUNDLED_CRYPT_KEYS) and not _CRYPT_KEYS_WARNED:
+            _CRYPT_KEYS_WARNED = True
+            console.print(
+                f"[yellow]crypt_keys.json лежит в дистрибутиве ({candidate})[/yellow]: "
+                "передашь каталог — передашь приватный ключ и возможность читать чужие "
+                f"подписки. Перенеси файл в {USER_CRYPT_KEYS}"
+            )
+        return candidate
     return None
 
 
@@ -1058,7 +1907,10 @@ def decrypt_crypt_link(link: str) -> str:
     if keys_path is not None:
         keys = json.loads(keys_path.read_text(encoding="utf-8"))
     else:
-        raise RuntimeError("нет crypt_keys.json рядом с orchestrator.py")
+        raise RuntimeError(
+            f"нет crypt_keys.json: положи свой ключ в {USER_CRYPT_KEYS} "
+            "или укажи путь в MIRRORWAF_CRYPT_KEYS"
+        )
     scheme = "happ" if link.lower().startswith("happ://") else "v2raytun"
     marker = re.search(r"(?:^|/)crypt3?/", link)
     payload = link[marker.end():] if marker else link
@@ -1103,6 +1955,48 @@ def decrypt_crypt_link(link: str) -> str:
         if last_error is None
         else f"не удалось расшифровать crypt-ссылку: {last_error}"
     )
+
+
+def verify_crypt_keys(path: Path | None = None) -> tuple[bool, str]:
+    """Проверяет файл ключей расшифровки: непустой JSON {имя: RSA PKCS#8 ≥ 2048 бит}."""
+    target = Path(path) if path is not None else crypt_keys_file()
+    if target is None or not target.is_file():
+        return False, "файл ключей не найден"
+    try:
+        keys = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return False, f"не читается как JSON: {type(exc).__name__}"
+    if not isinstance(keys, dict) or not keys:
+        return False, "ожидался непустой объект {имя: ключ}"
+    problems: list[str] = []
+    seen: dict[str, str] = {}
+    good = 0
+    for name, key_b64 in keys.items():
+        if not isinstance(key_b64, str) or not key_b64.strip():
+            problems.append(f"{name}: не строка")
+            continue
+        try:
+            modulus, private = _rsa_from_pkcs8(key_b64.strip())
+        except (ValueError, IndexError):  # base64/DER: любой сбой разбора = плохой ключ
+            problems.append(f"{name}: не RSA-ключ в PKCS#8")
+            continue
+        bits = modulus.bit_length()
+        if bits < 2048:
+            problems.append(f"{name}: ключ {bits} бит, нужен ≥ 2048")
+            continue
+        if not 1 < private < modulus:
+            problems.append(f"{name}: повреждён закрытый показатель")
+            continue
+        digest = hashlib.sha256(key_b64.strip().encode("utf-8")).hexdigest()[:12]
+        if digest in seen:
+            problems.append(f"{name}: дубль ключа {seen[digest]}")
+            continue
+        seen[digest] = str(name)
+        good += 1
+    if problems:
+        return False, "; ".join(problems)[:300]
+    return True, f"ключей: {good}, все RSA PKCS#8 ≥ 2048 бит"
+
 
 # --------------------------------------------------------------------------
 # загрузка подписки
@@ -1194,40 +2088,69 @@ def clean_nodes(nodes: list[Node]) -> list[Node]:
 
 
 def resolve_link(raw: str) -> list[Node]:
-    """Любая ссылка -> список узлов."""
+    """Любая ссылка (vless/trojan/vmess/ss/socks5/http-прокси, https:// подписка, crypt) -> список узлов."""
     raw = raw.strip().strip('"')
     if raw.lower().startswith(("v2raytun://", "happ://")):
         raw = decrypt_crypt_link(raw)
+    proto = unsupported_protocol(raw)
+    if proto:
+        raise RuntimeError(
+            f"протокол {proto} не поддерживается: MirrorWAF работает на Xray-core, который не "
+            "поднимает hysteria/hysteria2, tuic и sing-box; возьми в подписке узел vless://, "
+            "trojan://, vmess:// или ss://"
+        )
 
-    if raw.lower().startswith("vless://"):
-        node = parse_vless(raw)
-        if node:
-            return clean_nodes([node])
+    # Прямая одиночная ссылка (vless://, trojan://, vmess://, ss://, socks5://, http://user:pass@host:port)
+    direct = parse_proxy_uri(raw)
+    if direct is not None:
+        if not 1 <= direct.port <= 65535 or not direct.address.strip():
+            raise RuntimeError(f"некорректный адрес или порт в ссылке: {direct.address}:{direct.port}")
+        # Для прямого прокси (в т.ч. локального socks5://127.0.0.1:9050) не отбрасываем как баннер подписки
+        direct.remark = pretty_name(direct.remark or direct.address)
+        return [direct]
 
-    if raw.lower().startswith(("http://", "https://")):
+    if raw.lower().startswith(("http://", "https://")) and not is_direct_proxy_uri(raw):
         hwid = device_hwid()
+        skipped: dict[str, int] = {}
         with console.status(f"запрашиваю подписку (HWID {hwid[:8]}…)"):
             for attempt in range(2):
                 body = fetch_subscription(raw, hwid)
                 nodes = parse_subscription_body(body)
+                skipped = unsupported_in_body(body)
                 if nodes:
                     break
                 time.sleep(1.5 * (attempt + 1))
+        if not nodes and skipped:
+            raise RuntimeError(
+                f"в подписке только неподдерживаемые протоколы ({format_unsupported(skipped)}): "
+                "Xray-core не поднимает hysteria/hysteria2, tuic и sing-box; нужен узел vless://, "
+                "trojan://, vmess:// или ss://"
+            )
         if not nodes:
             raise RuntimeError(
                 "в ответе нет узлов. Если это HWID-панель — проверь, что устройство "
                 "зарегистрировано, и что ссылка не заблокирована по лимиту устройств"
             )
+        if skipped:
+            console.print(
+                f"[yellow]пропущено узлов неподдерживаемых протоколов: {format_unsupported(skipped)}[/yellow]"
+            )
+        raw_nodes = list(nodes)
         nodes = clean_nodes(nodes)
         if not nodes:
+            banners = [pretty_name(n.remark).strip() for n in raw_nodes if (n.remark or "").strip()]
+            banner_text = "\n  • " + "\n  • ".join(banners) if banners else ""
             raise RuntimeError(
-                "в подписке остались только служебные строки-заглушки без серверов — "
-                "похоже, устройство не выдало конфигурацию или подписка пуста"
+                "панель подписки не выдала рабочие серверы (вернулись только служебные сообщения):"
+                f"{banner_text}\n"
+                "Подсказка: если превышен лимит устройств (X-HWID) — открой пункт меню [hwid] "
+                "и возьми HWID из Happ / задай свой, либо сбрось устройства в боте подписки."
             )
         return nodes
 
     raise RuntimeError(
-        "неизвестный формат ссылки: ожидался vless://, https://, v2raytun://crypt/ или happ://crypt3/"
+        "неизвестный формат ссылки: ожидался vless://, trojan://, vmess://, ss://, "
+        "socks5://[user:pass@]host:port, http://[user:pass@]host:port, https:// подписка или v2raytun://crypt/"
     )
 
 
@@ -1752,6 +2675,24 @@ def _backup_proxy_settings() -> dict[str, Any]:
 
 def disable_system_proxy() -> int | None:
     """Изолированный контур: системный прокси выключен, прежние значения сохранены."""
+    if os.name != "nt":
+        if not nonwin_proxy.available():
+            console.print("[dim]системный прокси: не-Windows и нет networksetup/gsettings — пропускаю[/dim]")
+            return None
+        state = load_state()
+        if not (isinstance(state.get("proxy_backup"), dict) and "non_windows" in state["proxy_backup"]):
+            try:
+                state["proxy_backup"] = {"non_windows": nonwin_proxy.backup()}
+                save_state(state)
+            except (OSError, RuntimeError) as exc:
+                console.print(f"[yellow]не удалось сохранить настройки системного прокси: {exc}[/yellow]")
+                return None
+        try:
+            nonwin_proxy.disable()
+            console.print("[green]системный прокси отключён (прежние значения сохранены)[/green]")
+        except (OSError, RuntimeError) as exc:
+            console.print(f"[yellow]не удалось отключить системный прокси: {exc}[/yellow]")
+        return 0
     previous = _backup_proxy_settings()["enable"]
     if previous is None:
         return None
@@ -1771,7 +2712,26 @@ def enable_system_proxy(http_port: int, socks_port: int) -> None:
 
     Windows для HTTP/HTTPS ждёт HTTP-прокси, поэтому в Xray поднимается пара
     inbound-ов (socks + http), а в реестр пишутся обе схемы сразу.
+    На macOS и GNOME/Linux — экспериментально: только SOCKS через networksetup
+    или gsettings; если управлять прокси нечем — ошибка до запуска Xray.
     """
+    if os.name != "nt":
+        state = load_state()
+        try:
+            state["proxy_backup"] = {"non_windows": nonwin_proxy.backup()}
+            save_state(state)
+            nonwin_proxy.enable(http_port, socks_port)
+        except (OSError, RuntimeError) as exc:
+            state = load_state()
+            state.pop("proxy_backup", None)
+            save_state(state)
+            console.print(f"[bold red]не удалось включить системный прокси:[/bold red] {exc}")
+            raise
+        console.print(
+            f"[green]системный прокси включён[/green] "
+            f"[dim]({nonwin_proxy.describe()}, экспериментально)[/dim]: 127.0.0.1:{socks_port}"
+        )
+        return
     _backup_proxy_settings()
     server = f"http=127.0.0.1:{http_port};https=127.0.0.1:{http_port};socks=127.0.0.1:{socks_port}"
     try:
@@ -1789,6 +2749,18 @@ def enable_system_proxy(http_port: int, socks_port: int) -> None:
 def restore_system_proxy() -> None:
     """Возвращает ProxyEnable и ProxyServer к значениям до запуска скрипта."""
     state = load_state()
+    if os.name != "nt":
+        backup = state.pop("proxy_backup", None)
+        snapshot = backup.get("non_windows") if isinstance(backup, dict) else None
+        if snapshot is None:
+            return
+        save_state(state)
+        try:
+            nonwin_proxy.restore(snapshot)
+            console.print("[green]настройки прокси восстановлены[/green]")
+        except (OSError, RuntimeError) as exc:
+            console.print(f"[bold red]не удалось восстановить прокси:[/bold red] {exc}")
+        return
     backup = state.pop("proxy_backup", None)
     if backup is None:
         return
@@ -1833,45 +2805,16 @@ def auto_probe(xray_exe: Path, node: Node, port: int, alive) -> bool:
 # SOCKS5 и проверка выхода через Cloudflare
 # --------------------------------------------------------------------------
 
+# HTTP-пробы живут в mirrorwaf/probes/http.py; обёртки ниже передают текущий
+# офлайн-флаг и оставляют прежние имена (их подменяют тесты и вызывающий код).
+
 def socks_get(host: str, path: str, port: int = DEFAULT_PORT, timeout: float = 20.0) -> str:
     """Минимальный SOCKS5 + TLS клиент без внешних зависимостей (fallback)."""
-    sock = socket.create_connection(("127.0.0.1", port), timeout)
-    try:
-        sock.sendall(b"\x05\x01\x00")
-        if sock.recv(2) != b"\x05\x00":
-            raise RuntimeError("SOCKS5: метод авторизации отклонён")
-        target = host.encode()
-        sock.sendall(b"\x05\x01\x00\x03" + bytes([len(target)]) + target + struct.pack(">H", 443))
-        reply = sock.recv(4)
-        if reply[1] != 0:
-            raise RuntimeError(f"SOCKS5: код ошибки {reply[1]}")
-        atyp = reply[3]
-        sock.recv(4 if atyp == 1 else (sock.recv(1)[0] if atyp == 3 else 16))
-        sock.recv(2)
-        tls = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
-        tls.sendall(
-            f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: MirrorWAF/1.0\r\n"
-            f"Connection: close\r\n\r\n".encode()
-        )
-        chunks = b""
-        while True:
-            chunk = tls.recv(4096)
-            if not chunk:
-                break
-            chunks += chunk
-        tls.close()
-        return chunks.decode("utf-8", "replace")
-    finally:
-        sock.close()
+    return probe_http.socks_get(host, path, port, timeout, offline=_OFFLINE)
 
 
 def proxy_client(port: int = DEFAULT_PORT, timeout: float = 25.0):
-    if httpx is None:
-        return None
-    try:
-        return httpx.Client(proxy=f"socks5://127.0.0.1:{port}", timeout=timeout, follow_redirects=True)
-    except Exception:
-        return None
+    return probe_http.proxy_client(port, timeout, offline=_OFFLINE)
 
 
 def http_get(url: str, port: int = DEFAULT_PORT, timeout: float = 25.0) -> tuple[int, str]:
@@ -1880,24 +2823,7 @@ def http_get(url: str, port: int = DEFAULT_PORT, timeout: float = 25.0) -> tuple
     Таймаут параметром: при оценке десятков узлов один мёртвый не должен
     занимать воркер на 45 секунд (httpx + fallback).
     """
-    client = proxy_client(port, timeout)
-    if client is not None:
-        try:
-            with client:
-                response = client.get(url, headers={"User-Agent": "MirrorWAF/1.0"})
-                return response.status_code, response.text
-        except Exception:
-            pass
-    parsed = urllib.parse.urlsplit(url)
-    raw = socks_get(
-        parsed.hostname or "",
-        parsed.path or "/" + (f"?{parsed.query}" if parsed.query else ""),
-        port,
-        timeout,
-    )
-    head, _, body = raw.partition("\r\n\r\n")
-    match = re.match(r"HTTP/\d\.\d (\d{3})", head)
-    return (int(match.group(1)) if match else 0), body
+    return probe_http.http_get(url, port, timeout, offline=_OFFLINE)
 
 
 @dataclass
@@ -1911,6 +2837,8 @@ class Trace:
     timezone: str = ""
     city: str = ""
     language: str = ""
+    latitude: float | None = None
+    longitude: float | None = None
     blocked: bool = False
     verdicts: list[tuple[str, str, str]] = field(default_factory=list)
 
@@ -1920,6 +2848,9 @@ class Trace:
 
 def cloudflare_trace(port: int = DEFAULT_PORT, timeout: float = 25.0) -> Trace:
     trace = Trace()
+    if _OFFLINE:
+        trace.add("warn", "cloudflare", OFFLINE_MARK)
+        return trace
 
     # 1. Cloudflare: HTTP-код и точка присутствия
     try:
@@ -1934,11 +2865,11 @@ def cloudflare_trace(port: int = DEFAULT_PORT, timeout: float = 25.0) -> Trace:
         trace.add("alert", "cloudflare", f"запрос через прокси не прошёл: {type(exc).__name__}: {exc}")
         return trace
 
-    if trace.http_status in (403, 429, 1020):
+    if 200 <= trace.http_status < 300:
+        trace.add("ok", "cloudflare", f"HTTP {trace.http_status}, colo={trace.colo or '?'}")
+    else:
         trace.blocked = True
         trace.add("alert", "cloudflare", f"узел заблокирован Cloudflare (HTTP {trace.http_status})")
-    elif trace.http_status == 200:
-        trace.add("ok", "cloudflare", f"HTTP 200, colo={trace.colo or '?'}")
 
     if trace.tls:
         level = "ok" if trace.tls in ("TLSv1.3", "TLSv1.2") else "warn"
@@ -1955,6 +2886,10 @@ def cloudflare_trace(port: int = DEFAULT_PORT, timeout: float = 25.0) -> Trace:
                 trace.city = geo.get("city", "") or ""
                 trace.geo_country = (geo.get("country_code") or "").upper()
                 trace.timezone = (geo.get("timezone") or {}).get("id", "") or ""
+                if isinstance(geo.get("latitude"), (int, float)):
+                    trace.latitude = float(geo["latitude"])
+                if isinstance(geo.get("longitude"), (int, float)):
+                    trace.longitude = float(geo["longitude"])
                 trace.language = reference_language(trace)
                 if trace.ip and geo_ip and geo_ip != trace.ip:
                     trace.add("alert", "ip", f"Cloudflare видит {trace.ip}, гео-сервис {geo_ip}")
@@ -1992,6 +2927,8 @@ GEO_PROBE_URLS = (
 
 def probe_geo_services(port: int = DEFAULT_PORT, timeout: float = 5.0) -> list[tuple[str, str]]:
     """Ответил ли гео-сервис через узел: ``[(имя, «HTTP 200 за 0.4 с»)]``."""
+    if _OFFLINE:
+        return []
     result: list[tuple[str, str]] = []
     for name, url in GEO_PROBE_URLS:
         started = time.time()
@@ -2006,6 +2943,9 @@ def probe_geo_services(port: int = DEFAULT_PORT, timeout: float = 5.0) -> list[t
 def print_geo_services(port: int) -> None:
     """Строка о гео-сервисах и подсказка, почему карточки Location/Proxy висят."""
     probes = probe_geo_services(port)
+    if not probes:
+        console.print(f"[dim]гео-сервисы через узел: {OFFLINE_MARK}[/dim]")
+        return
     line = " · ".join(f"{name} {detail}" for name, detail in probes)
     if all(detail.startswith("HTTP 2") for _name, detail in probes):
         console.print(f"[dim]гео-сервисы через узел: {line}[/dim]")
@@ -2052,37 +2992,16 @@ def same_exit_pool(observed: str, declared: str) -> bool:
 
 
 def waf_probe(
-    port: int = DEFAULT_PORT, url: str | None = None, timeout: float = 15.0
+    port: int = DEFAULT_PORT, url: str | None = None, timeout: float = 12.0
 ) -> dict[str, Any]:
-    """Настоящий тест WAF: пускает ли узел защищённый сайт, а не только trace.
+    """Матрица реальных WAF-шлюзов через SOCKS5: Cloudflare, Akamai, CloudFront, Google."""
+    if _OFFLINE:
+        return {"url": url or PROTECTED_PROBE_URL, "blocked": False, "status_code": 0, "error": OFFLINE_MARK}
+    if httpx is None:
+        return {"url": url or PROTECTED_PROBE_URL, "blocked": False, "status_code": 0, "error": "httpx недоступен"}
+    from mirrorwaf.reputation_gateways import probe_waf_matrix
 
-    ``cdn-cgi/trace`` отдаёт 200 почти всегда, поэтому «чистый» узел, который
-    режет нормальные сайты, проходил проверку. Цель по умолчанию — сайт под
-    Cloudflare, который пускает обычный GET: тогда 403/429/503 или
-    ``cf-mitigated`` означают блокировку именно по репутации выхода, а сетевой
-    сбой — «нет данных», а не ложный «зелёный».
-    """
-    target = url or PROTECTED_PROBE_URL
-    client = proxy_client(port, timeout=timeout)
-    if client is None:
-        return {"url": target, "blocked": False, "status_code": 0, "error": "httpx недоступен"}
-    try:
-        with client:
-            response = client.get(target, follow_redirects=True)
-    except Exception as exc:  # noqa: BLE001 - любой сетевой сбой это «нет данных»
-        return {"url": target, "blocked": False, "status_code": 0,
-                "error": f"{type(exc).__name__}: {exc}"[:160]}
-    body = (response.text or "")[:6000].lower()
-    mitigated = bool(response.headers.get("cf-mitigated"))
-    challenge = "cf-chl" in body or "just a moment" in body or "attention required" in body
-    blocked = mitigated or challenge or response.status_code in (403, 429, 503)
-    return {
-        "url": target,
-        "status_code": response.status_code,
-        "blocked": blocked,
-        "mitigated": mitigated,
-        "error": "",
-    }
+    return probe_waf_matrix(port, custom_url=url, timeout=timeout)
 
 
 #: Серия замеров для качества связи: по ней видно потери и джиттер.
@@ -2103,6 +3022,9 @@ def probe_quality(
     несколько подряд и сверху качает мегабайт: медленный, но чистый выход без
     этого выглядит в таблице таким же, как стабильный.
     """
+    if _OFFLINE:
+        return {"samples": 0, "latency_ms": None, "jitter_ms": None, "loss_pct": None,
+                "speed_kbps": None, "error": OFFLINE_MARK}
     attempts = max(1, samples)
     latencies: list[int] = []
     for _ in range(attempts):
@@ -2160,6 +3082,7 @@ THOROUGH_WAF_TIMEOUT = 20.0
 THOROUGH_WAF_ATTEMPTS = 3
 PROBE_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0"
 _SCORE_LOCK = threading.Lock()
+_CACHE_LOCK = threading.Lock()
 _LAST_SCORE_CALL = 0.0
 
 
@@ -2174,59 +3097,91 @@ def _cache_read() -> dict[str, Any]:
 def _cache_write(cache: dict[str, Any]) -> None:
     try:
         RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-        PROBES_CACHE_FILE.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = PROBES_CACHE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, PROBES_CACHE_FILE)
     except OSError:
         pass
 
 
-def cache_get(key: str, ttl: float) -> Any:
-    item = _cache_read().get(key)
+def cache_get_any(key: str, max_age: float | None = None) -> tuple[Any, float | None]:
+    """Значение из кэша и его возраст в секундах.
+
+    (None, None) — записи нет или она старше max_age. --offline читает этим
+    путём устаревшие записи: честное «кэш N часов назад» лучше пустоты.
+    """
+    with _CACHE_LOCK:
+        item = _cache_read().get(key)
     if not isinstance(item, dict):
-        return None
+        return None, None
     try:
-        age = time.time() - float(item.get("at") or 0)
+        age = max(0.0, time.time() - float(item.get("at") or 0))
     except (TypeError, ValueError):
-        return None
-    return item.get("value") if age <= ttl else None
+        return None, None
+    if max_age is not None and age > max_age:
+        return None, None
+    return item.get("value"), age
+
+
+def cache_get(key: str, ttl: float) -> Any:
+    value, _age = cache_get_any(key, ttl)
+    return value
 
 
 def cache_set(key: str, value: Any) -> None:
-    cache = _cache_read()
-    cache[key] = {"at": time.time(), "value": value}
-    _cache_write(cache)
+    with _CACHE_LOCK:
+        cache = _cache_read()
+        cache[key] = {"at": time.time(), "value": value}
+        _cache_write(cache)
+
+
+#: Сколько --offline принимает устаревшие записи кэша; старше — «нет данных».
+OFFLINE_CACHE_MAX_AGE = 30 * 24 * 3600.0
+OFFLINE_MARK = "офлайн-режим: сеть отключена (--offline)"
+_OFFLINE = False
+
+
+def set_offline(value: bool) -> None:
+    """Включает режим без сети: пробы берут только кэш из .runtime/."""
+    global _OFFLINE
+    _OFFLINE = bool(value)
+
+
+def is_offline() -> bool:
+    return _OFFLINE
 
 
 def get_json(
     url: str, port: int | None = None, timeout: float = 12.0
 ) -> Any:
-    """JSON по HTTP, при необходимости — через SOCKS-прокси стенда."""
-    if httpx is None:
-        return None
-    try:
-        if port:
-            client = proxy_client(port, timeout=timeout)
-            if client is None:
-                return None
-            with client:
-                return client.get(url, headers={"User-Agent": PROBE_UA}, follow_redirects=True).json()
-        with httpx.Client(timeout=timeout, follow_redirects=True,
-                          headers={"User-Agent": PROBE_UA}) as client:
-            return client.get(url).json()
-    except Exception:  # noqa: BLE001 - любая сетевая ошибка = «нет данных»
-        return None
+    """JSON по HTTP, при необходимости — через SOCKS-прокси стенда.
+
+    В --offline запросов нет вообще: None значит «нет данных», как при
+    сетевой ошибке, поэтому вызывающие коды не отличают офлайн от сбоя сети.
+    """
+    return probe_http.get_json(url, port, timeout, offline=_OFFLINE, user_agent=PROBE_UA)
 
 
-def probe_dns_leak(port: int = DEFAULT_PORT, exit_ip: str = "") -> dict[str, Any]:
+def probe_dns_leak(
+    port: int = DEFAULT_PORT, exit_ip: str = "", *, fresh: bool = False
+) -> dict[str, Any]:
     """Какой резолвер видят авторитетные серверы, когда запрос идёт через узел.
 
     `edns.ip-api.com` отвечает 302 на уникальный поддомен, и этот поддомен
     должен резолвиться уже на стороне выхода. Если в ответе локальный
     провайдер — DNS утекает мимо туннеля, сколько бы prefs ни были выставлены.
+    `fresh=True` игнорирует кэш: замер после нагрузки должен быть новым.
     """
     key = f"dns:{exit_ip}:{port}"
-    cached = cache_get(key, DNS_CACHE_TTL)
-    if isinstance(cached, dict):
-        return cached
+    if _OFFLINE:
+        cached, _age = cache_get_any(key, OFFLINE_CACHE_MAX_AGE)
+        if isinstance(cached, dict):
+            return cached
+        return {"resolver_ip": "", "resolver_geo": "", "resolver_country": "", "error": OFFLINE_MARK}
+    if not fresh:
+        cached = cache_get(key, DNS_CACHE_TTL)
+        if isinstance(cached, dict):
+            return cached
     data = get_json("https://edns.ip-api.com/json", port, 12.0)
     result: dict[str, Any] = {
         "resolver_ip": "", "resolver_geo": "", "resolver_country": "", "error": "",
@@ -2246,6 +3201,9 @@ def probe_dns_leak(port: int = DEFAULT_PORT, exit_ip: str = "") -> dict[str, Any
 def resolver_country(ip: str) -> str:
     """Страна резолвера: по ней видно, резолвят ли имена выход или домашний провайдер."""
     key = f"geo:{ip}"
+    if _OFFLINE:
+        cached, _age = cache_get_any(key, OFFLINE_CACHE_MAX_AGE)
+        return cached if isinstance(cached, str) else ""
     cached = cache_get(key, REPUTATION_TTL)
     if isinstance(cached, str):
         return cached
@@ -2272,7 +3230,7 @@ def probe_fraud_score(
     молчания нельзя, иначе строка врёт «чисто» там, где ничего не измерено.
     """
     global _LAST_SCORE_CALL
-    if httpx is None or not ip:
+    if _OFFLINE or httpx is None or not ip:
         return None
     # Замок держим только на паузу между запросами: сеть под ним сериализовала бы
     # всех воркеров оценки узлов и превращала параллельный замер в очередь.
@@ -2360,112 +3318,26 @@ def probe_reputation(
     port: int | None = None,
     fresh: bool = False,
 ) -> dict[str, Any]:
-    """Репутация выхода: ip-api + proxycheck.io + Fraud Score, итог в ``risk``.
-
-    ``port`` — SOCKS-порт узла: когда прямое соединение со стендом закрыто,
-    те же источники опрашиваются через сам выход, и «нет данных» больше не
-    притворяется чистым адресом. ``fresh`` — обойти часовой кэш: тщательной
-    проверке нужен текущий ответ источников, а не вчерашний вердикт.
+    """Многошлюзовая параллельная репутация IP через SOCKS5 (0% нагрузки на VPS, без API-ключей):
+    ipapi.is + ip-api + proxycheck.io (HTTPS) + Scamalytics + StopForumSpam + DNSBL(8 зон) + Shodan + Blackbox.
     """
     if not ip:
         return {}
-    # Версия в ключе: записи прежнего алгоритма (fraud 0/100 как «чисто») не должны
-    # переживать смену правил — иначе час после правки таблица показывает старую ложь.
-    key = f"rep:v4:{ip}"
+    key = f"rep:v5:{ip}"
+    if _OFFLINE:
+        cached, age = cache_get_any(key, OFFLINE_CACHE_MAX_AGE)
+        if isinstance(cached, dict) and isinstance(cached.get("risk"), int):
+            age = float(age or 0.0)
+            return {**cached, "cached": True, "stale": age > REPUTATION_TTL, "cache_age": int(age)}
+        return {"offline": True}
     if not fresh:
         cached = cache_get(key, REPUTATION_TTL)
         if isinstance(cached, dict) and isinstance(cached.get("risk"), int):
             return cached
-    result: dict[str, Any] = {
-        "ip": ip, "asn": "", "isp": "", "hosting": False, "proxy": False,
-        "mobile": None, "fraud": None, "risk": None, "clean": False,
-        "abuser": False, "flags": [], "sources": [],
-        #: Установлен ли тип узла: ip-api прямо сказал hosting/нет, либо имя
-        #: провайдера выдало датацентр, либо proxycheck назвал тип датацентром.
-        #: Молчание источников — «неизвестно», а не «чисто».
-        "flags_known": False,
-    }
-    api = get_json(
-        f"http://ip-api.com/json/{ip}?fields=status,as,asname,isp,org,reverse,proxy,hosting,mobile",
-        port,
-        timeout,
-    )
-    if isinstance(api, dict) and api.get("status") == "success":
-        result.update(
-            asn=str(api.get("as") or ""),
-            isp=str(api.get("isp") or api.get("org") or ""),
-            hosting=bool(api.get("hosting")),
-            proxy=bool(api.get("proxy")),
-            mobile=api.get("mobile"),
-        )
-        result["sources"].append("ip-api")
-        result["flags_known"] = True
-    if not result["asn"]:
-        who = get_json(f"https://ipwho.is/{ip}", port, timeout)
-        if isinstance(who, dict) and who.get("success", True):
-            conn = who.get("connection") or {}
-            if conn.get("asn"):
-                result["asn"] = f"AS{conn.get('asn')} {conn.get('org') or ''}".strip()
-            result["isp"] = str(conn.get("isp") or result["isp"])
-            result["sources"].append("ipwho.is")
-        if not result["asn"]:
-            # Два независимых резолвера подряд молчат редко, но тогда имя
-            # провайдера берём ещё из одного: по нему ниже видно датацентр.
-            info = get_json(f"https://ipinfo.io/{ip}/json", port, timeout)
-            if isinstance(info, dict) and info.get("org"):
-                tag, _, name = str(info["org"]).partition(" ")
-                result["asn"] = f"{tag} {name}".strip()
-                result["isp"] = name
-                result["sources"].append("ipinfo.io")
-    # Эвристика по имени провайдера: ip-api часто недоступен, а ipwho.is про
-    # датацентр молчит, и тогда серверный выход проходит за жилой.
-    haystack = f"{result['asn']} {result['isp']}".lower()
-    if any(hint in haystack for hint in REPUTATION_HOSTING_NAME_HINTS):
-        result["hosting"] = True
-        result["flags_known"] = True
-    proxycheck = probe_proxycheck(ip, timeout, port)
-    if proxycheck:
-        result["sources"].append("proxycheck.io")
-        kind = proxycheck["type"].strip().lower()
-        # Тип от proxycheck сам по себе «чистоту» не подтверждает: «Business»
-        # ничего про датацентр не доказывает, а «hosting/vpn» ставит флаг.
-        if kind in REPUTATION_HOSTING_TYPES:
-            result["hosting"] = True
-            result["flags_known"] = True
-        if proxycheck["proxy"] or kind == "vpn":
-            result["proxy"] = True
-        if kind == "compromised server":
-            result["abuser"] = True
-    fraud = probe_fraud_score(ip, timeout, port)
-    if fraud is not None:
-        result["fraud"] = fraud
-        result["sources"].append("scamalytics")
-    result["flags"] = [
-        name
-        for name, flagged in (
-            ("хостинг/датацентр", result["hosting"]),
-            ("прокси/VPN", result["proxy"]),
-            ("абуз", result["abuser"]),
-        )
-        if flagged
-    ]
-    result["risk"] = reputation_risk(result)
-    if not result["flags_known"]:
-        # Ни один источник не смог сказать про хостинг/прокси: адрес не проверен
-        # по типу узла, и такой выход не должен выглядеть как проверенно чистый.
-        result["risk"] = min(result["risk"] + REPUTATION_UNKNOWN_PENALTY, 100)
-    # «Чисто» ставим только когда его подтвердили два источника, тип узла известен
-    # и ни один флаг не поднят: молчание источников — «нет данных», а не чистота.
-    result["clean"] = (
-        result["risk"] == 0
-        and result["flags_known"]
-        and not result["hosting"]
-        and not result["proxy"]
-        and not result["abuser"]
-        and fraud is not None
-        and len(result["sources"]) >= 2
-    )
-    if result["sources"]:
+    from mirrorwaf.reputation_gateways import evaluate_ip_reputation
+
+    result = evaluate_ip_reputation(ip, port=port, timeout=timeout, include_dnsbl=True)
+    if result.get("sources"):
         cache_set(key, result)
     return result
 
@@ -2479,6 +3351,11 @@ def probe_peet(port: int = DEFAULT_PORT, exit_ip: str = "") -> dict[str, Any]:
     порядок опций и строку p0f — то, что видит защищённый сайт.
     """
     key = f"peet:{exit_ip}:{port}"
+    if _OFFLINE:
+        cached, _age = cache_get_any(key, OFFLINE_CACHE_MAX_AGE)
+        if isinstance(cached, dict):
+            return cached
+        return {**_empty_peet("httpx"), "error": OFFLINE_MARK}
     cached = cache_get(key, PEET_CACHE_TTL)
     if isinstance(cached, dict):
         return cached
@@ -2564,84 +3441,14 @@ def render_trace(trace: Trace) -> None:
 # --------------------------------------------------------------------------
 
 def build_xray_config(
-    node: Node, port: int = DEFAULT_PORT, http_port: int | None = None
+    node: Node,
+    port: int = DEFAULT_PORT,
+    http_port: int | None = None,
+    *,
+    block_lan: bool = False,
 ) -> dict[str, Any]:
-    stream: dict[str, Any] = {"network": "raw" if node.network in ("tcp", "") else node.network}
-    if node.security:
-        stream["security"] = node.security
-    if node.security == "reality":
-        stream["realitySettings"] = {
-            "serverName": node.sni,
-            "fingerprint": node.fingerprint or "chrome",
-            "publicKey": node.public_key,
-            "shortId": node.short_id,
-        }
-    elif node.security in ("tls", "xtls"):
-        stream["tlsSettings"] = {"serverName": node.sni, "fingerprint": node.fingerprint or "chrome"}
-    if node.network not in ("tcp", "", "raw"):
-        stream["network"] = node.network
-
-    inbounds: list[dict[str, Any]] = [
-        {
-            "tag": "socks-in",
-            "listen": "127.0.0.1",
-            "port": port,
-            "protocol": "socks",
-            "settings": {"udp": True, "auth": "noauth"},
-            "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
-        }
-    ]
-    if http_port:
-        inbounds.append(
-            {
-                "tag": "http-in",
-                "listen": "127.0.0.1",
-                "port": http_port,
-                "protocol": "http",
-                "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
-            }
-        )
-
-    return {
-        "log": {"loglevel": "warning"},
-        "inbounds": inbounds,
-        "outbounds": [
-            {
-                "tag": "proxy",
-                "protocol": "vless",
-                "settings": {
-                    "vnext": [
-                        {
-                            "address": node.address,
-                            "port": node.port,
-                            "users": [{"id": node.uuid, "encryption": "none", "flow": node.flow}],
-                        }
-                    ]
-                },
-                "streamSettings": stream,
-            },
-            {"tag": "direct", "protocol": "freedom"},
-            {"tag": "block", "protocol": "blackhole"},
-        ],
-        "routing": {
-            "domainStrategy": "AsIs",
-            "rules": [
-                {
-                    "type": "field",
-                    "ip": ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
-                           "::1/128", "fc00::/7"],
-                    "outboundTag": "direct",
-                },
-                {
-                    # Киль-свитч на уровне ядра: IPv6, который не ушёл в туннель,
-                    # раньше утекал напрямую с реальным адресом.
-                    "type": "field",
-                    "ip": ["::/0"],
-                    "outboundTag": "block",
-                },
-            ],
-        },
-    }
+    """Полный конфиг Xray (VLESS/Trojan/VMess/SS/SOCKS5/HTTP + IPv6 и LAN Anti-Scan Kill-Switch)."""
+    return build_xray_config_ex(node, port=port, http_port=http_port, block_lan=block_lan)
 
 
 def port_busy(port: int) -> bool:
@@ -2652,12 +3459,23 @@ def port_busy(port: int) -> bool:
         return False
 
 
+def _purge_xray_config() -> None:
+    """Удаляет xray-config.json: в нём UUID/пароль узла и пароль SOCKS-входа."""
+    try:
+        XRAY_CONFIG.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def stop_background_xray(port: int = DEFAULT_PORT) -> bool:
     """Останавливает процесс, слушающий SOCKS-порт.
 
     Сначала — собственный хэндл (работает всегда), затем taskkill по PID
     (пригодится для ядра, оставленного прошлым запуском `--keep`).
+    Конфиг с секретами удаляется и здесь, и в atexit: секрет не должен
+    пережить туннель.
     """
+    _purge_xray_config()
     process = _CURRENT_XRAY
     if process is not None and process.poll() is None:
         pid = process.pid
@@ -2667,6 +3485,7 @@ def stop_background_xray(port: int = DEFAULT_PORT) -> bool:
         except subprocess.TimeoutExpired:
             process.kill()
         unregister_process(pid)
+        _purge_xray_config()
         return True
     pid = _pid_on_port(port)
     if pid is None:
@@ -2684,6 +3503,7 @@ def stop_background_xray(port: int = DEFAULT_PORT) -> bool:
             "Запусти терминал от администратора или закрой процесс вручную"
         )
     unregister_process(pid)
+    _purge_xray_config()
     return True
 
 
@@ -3011,7 +3831,12 @@ def release_instance_lock() -> None:
 
 
 def start_xray(
-    exe: Path, node: Node, port: int = DEFAULT_PORT, http_port: int | None = None
+    exe: Path,
+    node: Node,
+    port: int = DEFAULT_PORT,
+    http_port: int | None = None,
+    *,
+    block_lan: bool = False,
 ) -> subprocess.Popen:
     global _CURRENT_XRAY
     for busy in (port, http_port):
@@ -3029,8 +3854,10 @@ def start_xray(
             time.sleep(0.8)
 
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    config = build_xray_config(node, port, http_port)
+    config = build_xray_config(node, port, http_port, block_lan=block_lan)
     XRAY_CONFIG.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+    #: В конфиге UUID/пароль узла и пароль SOCKS: не оставляем его читаемым всем.
+    harden_secret_file(XRAY_CONFIG)
     log = open(XRAY_LOG, "w", encoding="utf-8")
     process = subprocess.Popen(
         [str(exe), "run", "-c", str(XRAY_CONFIG)],
@@ -3112,6 +3939,7 @@ def _silence_stand_logs() -> None:
         handler = logging.FileHandler(STAND_LOG, encoding="utf-8")
     except OSError:
         return
+    harden_secret_file(STAND_LOG)
     handler.setFormatter(
         logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
     )
@@ -3119,7 +3947,9 @@ def _silence_stand_logs() -> None:
         logger = logging.getLogger(name)
         logger.handlers = [handler]
         logger.propagate = False
-        logger.setLevel(logging.INFO)
+        #: access-лог содержит IP клиентов туннеля: держим его в .runtime, но не
+        #: пишем строки INFO. Ошибки (WARNING+) остаются.
+        logger.setLevel(logging.WARNING if name == "uvicorn.access" else logging.INFO)
 
 
 def _start_stand_in_thread(port: int) -> bool:
@@ -3266,20 +4096,14 @@ def ensure_stand(port: int = DEFAULT_STAND_PORT, timeout: float = 45.0) -> str |
 # AdsPower Local API
 # --------------------------------------------------------------------------
 
-COUNTRY_LANG = {
-    "NL": "nl-NL", "DE": "de-DE", "AT": "de-AT", "ES": "es-ES", "FR": "fr-FR",
-    "GB": "en-GB", "US": "en-US", "RU": "ru-RU", "EE": "et-EE", "FI": "fi-FI",
-    "PL": "pl-PL", "SE": "sv-SE", "LV": "lv-LV", "LT": "lt-LT", "TR": "tr-TR",
-    "CH": "de-CH", "IT": "it-IT", "CZ": "cs-CZ", "SK": "sk-SK", "BY": "be-BY",
-    "KZ": "kk-KZ", "UA": "uk-UA", "CA": "en-CA", "JP": "ja-JP", "SG": "en-SG",
-    "HK": "zh-HK", "AE": "ar-AE", "GE": "ka-GE", "AM": "hy-AM", "MD": "ro-MD",
-    "RO": "ro-RO", "BG": "bg-BG", "HU": "hu-HU", "DK": "da-DK", "NO": "nb-NO",
-}
+from mirrorwaf.geo_persona import COUNTRY_PERSONAS as _COUNTRY_PERSONAS, persona_for_country as _persona_for_country
+
+COUNTRY_LANG = {cc: p.primary_locale for cc, p in _COUNTRY_PERSONAS.items()}
 
 
 def reference_language(trace: "Trace") -> str:
     code = (trace.geo_country or trace.country or "").upper()
-    return COUNTRY_LANG.get(code, "en-US")
+    return _persona_for_country(code).primary_locale
 
 
 def base_language_tag(tag: str) -> str:
@@ -3513,117 +4337,124 @@ def build_browser_options(
     headless: bool = False,
     profile: "Profile | None" = None,
     exit_ip: str = "",
+    *,
+    country_code: str = "",
+    latitude: float | None = None,
+    longitude: float | None = None,
 ) -> dict[str, Any]:
-    """Параметры Camoufox — только те ключи, что есть в launch_options().
+    """Параметры Camoufox в режиме Geo-Resident (максимум сходства с реальным местным жителем).
 
-    Проверено на camoufox 0.5.9:
-    * ``proxy`` принимает ровно ``{"server": "socks5://host:port"}``;
-    * ``screen`` — связанный ``camoufox.fingerprints.Screen``, а не словарь
-      width/height (словарь падает на ``.as_conditions``);
-    * ``window`` задаёт внешний размер окна (outerWidth/outerHeight);
-    * ``config={"timezone": ...}`` кладёт таймзону в CAMOU_CONFIG — ключа
-      ``timezone`` в ``launch()`` нет, он уходит в Playwright и падает TypeError.
-
-    ``exit_ip`` важнее, чем кажется: при ``geoip=True`` Camoufox сам ищет
-    внешний адрес через прокси и ходит за ним на ``ipecho.net``
-    (``camoufox/ip.py:142``). Через узел этот хост не отвечает, поиск падает
-    молча, геолокация не подставляется — и браузер отдаёт таймзону хозяйской
-    машины (в прогоне 29.11 так и вышло: Europe/Moscow при выходе в NL).
-    Поэтому адрес выхода, уже известный стенду, передаём готовым: тогда
-    ``get_geolocation`` читает локальную базу MaxMind без единого запроса.
-
-    ``navigator.language`` ставим в ``config`` явно: с постоянным профилем
-    ``intl.locale.requested`` из прошлого запуска переживает перезапуск, и
-    браузер рапортовал ``nl`` вместо ``nl-NL`` — регион терялся, строка рдела.
-
-    ``viewport`` намеренно не передаётся: при подменённом window Playwright
-    использует no_viewport, иначе Juggler зависает (camoufox#666). Внутренний
-    размер окна следует за ``window=(1920, 1080)``.
+    Ключевые гарантии антифрод-чистоты:
+    - OS <-> WebGL <-> CPU согласованы из проверенной БД Camoufox 0.5.9 (детерминировано на профиль);
+    - полная Geo-Persona: ``locale=[...]`` + ``headers.Accept-Language`` с весами + ``intl.accept_languages``
+      + координаты города и точная таймзона (через MaxMind или безопасный fallback);
+    - WebRTC живой (``block_webrtc=False`` по умолчанию), с нативным C++ IP-спуфингом на ``exit_ip``
+      и запретом LAN/host кандидатов (``no_host=True``, ``proxy_only_if_behind_proxy=True``);
+    - реалистичная геометрия окна под системную панель задач (``outerHeight <= availHeight``);
+    - никаких палевных privacy-флагов (``beacon.enabled=True``, ``dom.gamepad.enabled=True``,
+      ``canvas_noise=False``, ``donottrackheader.enabled=False``).
     """
     from camoufox.fingerprints import Screen
+    from mirrorwaf.geo_persona import (
+        persona_for_country,
+        persona_for_locale,
+        resolve_geo_coords,
+        select_hardware_preset,
+    )
 
-    width, height = BROWSER_SCREEN
-    # ``geoip`` принимает либо готовый адрес, либо True: во втором случае
-    # Camoufox сам ищет внешний IP через прокси и падает InvalidIP, если узел
-    # не пускает на ipecho.net/ipify. Поэтому булев True не передаём вообще:
-    # либо адрес из базы MaxMind (без сети), либо ручная таймзона ниже.
-    geoip: str | bool = False
-    geo_ready = False
-    if exit_ip:
-        try:
-            from camoufox.geolocation import get_geolocation
+    profile = profile or ACTIVE_PROFILE
+    width, height = profile.resolution if profile is not None else BROWSER_SCREEN
+    os_plat = (profile.os_platform if (profile is not None and profile.os_platform) else DEFAULT_PLATFORM)
+    explicit_webgl = (
+        (profile.webgl_vendor, profile.webgl_renderer)
+        if (profile is not None and profile.webgl_vendor and profile.webgl_renderer)
+        else None
+    )
+    hw = select_hardware_preset(
+        os_plat,
+        seed=(profile.seed if profile is not None and profile.seed else f"sterile-{os_plat}"),
+        explicit_webgl=explicit_webgl,
+        explicit_cores=(profile.cores if (profile is not None and profile.cores) else None),
+    )
+    persona = persona_for_country(country_code) if country_code else persona_for_locale(locale)
+    geo = resolve_geo_coords(
+        exit_ip,
+        persona.country_code,
+        lat=latitude,
+        lon=longitude,
+        timezone_name=timezone_name if (timezone_name and timezone_name != "UTC") else "",
+    )
+    win_w, win_h = hw.window_size((width, height))
+    webrtc_mode = profile.webrtc if profile is not None else "spoof"
+    hard_block_webrtc = webrtc_mode == "block"
 
-            get_geolocation(exit_ip)
-            geoip, geo_ready = exit_ip, True
-        except Exception:  # noqa: BLE001 - без базы гео браузер всё равно должен подняться
-            geoip = False
+    config: dict[str, Any] = {
+        "window.devicePixelRatio": 1,
+        "navigator.hardwareConcurrency": hw.cores,
+        "navigator.language": persona.primary_locale,
+        "headers.Accept-Language": persona.accept_language,
+    }
+    if not geo["maxmind_ok"]:
+        config["timezone"] = geo["timezone"]
+        config["geolocation:latitude"] = geo["latitude"]
+        config["geolocation:longitude"] = geo["longitude"]
+        config["geolocation:accuracy"] = geo["accuracy"]
+        if not hard_block_webrtc and exit_ip:
+            if ":" in exit_ip:
+                config["webrtc:ipv6"] = exit_ip
+            else:
+                config["webrtc:ipv4"] = exit_ip
+
     options: dict[str, Any] = {
         "headless": headless,
         "proxy": {"server": f"socks5://127.0.0.1:{socks_port}"},
-        "geoip": geoip,
-        "locale": [locale],
+        "geoip": geo["geoip"],
+        "locale": list(persona.locales),
         "humanize": True,
-        "os": DEFAULT_PLATFORM,
-        "webgl_config": BROWSER_WEBGL,
-        # Явный False, а не «как по умолчанию»: при canvas_noise=None Camoufox
-        # решает, совпадают ли пиксели с заявленной личностью, и на любой
-        # нестыковке подменяет чтение холста случайными данными
-        # (camoufox/utils.py:plan_rendering). Стенд видит два разных хеша и
-        # ставит «canvas шум» — строка красная на каждом узле, хотя шум мы не
-        # просили. С False чтение холста настоящее и одинаковое: отпечаток
-        # стабилен, а профиль с шумом по-прежнему перекрывает это значение.
+        "os": hw.os_platform,
+        "webgl_config": hw.webgl_pair(),
         "canvas_noise": False,
+        "block_webrtc": hard_block_webrtc,
         "screen": Screen(
             min_width=width, max_width=width, min_height=height, max_height=height
         ),
-        "window": (width, height),
-        # Экран и локаль задаются осознанно, поэтому предупреждения Camoufox о
-        # ручной подмене тут шум: без i_know_what_im_doing он сыплет LeakWarning
-        # в консоль, хотя мы как раз убираем утечку.
+        "window": (win_w, win_h),
         "i_know_what_im_doing": True,
-        # DPR 1: иначе патч экрана умножает CSS-размер на дробный масштаб и
-        # страница видит ширину вида 2133,3333333333335. Ключей
-        # window.phys_width/height в 0.5.9 нет — Camoufox их пропускает с
-        # записью "Skipping unknown patch", поэтому не передаём.
-        "config": {"window.devicePixelRatio": 1},
+        "config": config,
     }
-    language, _, region = locale.partition("-")
-    if language and region:
-        options["config"].update(
-            {
-                "navigator.language": locale,
-                "locale:language": language,
-                "locale:region": region,
-            }
-        )
-    if not geo_ready and timezone_name:
-        # База MaxMind не знает адрес: подставляем таймзону узла вручную, чтобы
-        # браузер не отдавал таймзону хозяйской машины. i_know_what_im_doing
-        # выше отключает LeakWarning про ручную подмену.
-        options["config"]["timezone"] = timezone_name
-    # Профиль перекрывает экран/окно и добавляет постоянную папку браузера.
-    # Таймзона остаётся geoip: ручной config спорил с ним и давал LeakWarning.
-    profile = profile or ACTIVE_PROFILE
     if profile is not None:
-        options.update(profile_launch_options(profile))
+        options.update(profile_launch_options(profile, hw=hw))
+
     options["firefox_user_prefs"] = {
-        # Иначе Firefox резолвит имена системно и провайдер видит домены,
-        # хотя трафик идёт через узел: классическая утечка DNS в SOCKS5.
+        # Сетевой и DNS-контур: никаких утечек мимо SOCKS5
         "network.proxy.socks_remote_dns": True,
         "network.proxy.socks_version": 5,
+        "network.proxy.no_proxies_on": "",
         "network.trr.mode": 5,
         "network.dns.disablePrefetch": True,
+        "network.dns.disablePrefetchFromHTTPS": True,
         "network.prefetch-next": False,
+        "network.predictor.enabled": False,
         "network.http.speculative-parallel-limit": 0,
+        # WebRTC: API живой (кроме явного block), но без утечки LAN/host IP
+        "media.peerconnection.enabled": not hard_block_webrtc,
+        "media.peerconnection.ice.default_address_only": True,
+        "media.peerconnection.ice.no_host": True,
+        "media.peerconnection.ice.proxy_only_if_behind_proxy": True,
+        # Антифрод-чистота: стандартные веб-API живые как в стоковом Firefox
+        "beacon.enabled": True,
+        "dom.gamepad.enabled": True,
+        "geo.enabled": True,
+        "privacy.donottrackheader.enabled": False,
+        "network.cookie.cookieBehavior": 5,
+        # Гасим только фоновую телеметрию Mozilla (не видна сайтам)
+        "toolkit.telemetry.enabled": False,
+        "network.captive-portal-service.enabled": False,
+        "network.connectivity-service.enabled": False,
+        # Локаль и Accept-Language переживают перезапуск постоянного профиля
+        "intl.accept_languages": ", ".join(persona.locales),
+        "intl.locale.requested": persona.primary_locale,
     }
-    if locale:
-        # Заголовок Accept-Language должен идти из того же места, что и
-        # navigator.languages: иначе стенд видит «en-US» при языке «ru-RU».
-        options["firefox_user_prefs"]["intl.accept_languages"] = locale
-        # Полный тег в prefs: launch_options ставит его через setdefault, поэтому
-        # наше значение переживает и geoip, и постоянный профиль. Без этого
-        # профиль отдавал «nl» вместо «nl-NL» — регион терялся при перезапуске.
-        options["firefox_user_prefs"]["intl.locale.requested"] = locale
     return options
 
 
@@ -3665,34 +4496,111 @@ PROFILE_PORT_BASE = 10810
 RESOLUTION_CHOICES = ((1920, 1080), (2560, 1440), (1366, 768), (1536, 864))
 PLATFORM_CHOICES = ("windows", "macos", "linux")
 
+#: Белый список: буквы (включая кириллицу), цифры, пробел, точка, дефис и «_».
+_PROFILE_NAME_RE = re.compile(r"[\w .-]{1,64}", re.UNICODE)
+#: Устройства Windows: каталог с таким именем создать нельзя, а «CON.» обходил бы запрет.
+_WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+#: Кириллица в слаге: папка «Работа» остаётся читаемой, а не «profile-…».
+_PROFILE_TRANSLIT = str.maketrans(
+    "абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+    "abvgdeezziyklmnoprstufhccss_y_eua",
+)
+
+
+def validate_profile_name(name: str) -> str:
+    """Проверяет имя профиля: без путей, «..», хвостовых точек и устройств Windows.
+
+    Имя — ключ реестра профилей и основа каталога, поэтому оно нормализуется
+    (обрезаются внешние пробелы) и либо принимается целиком, либо отвергается.
+    """
+    clean = (name or "").strip()
+    if not clean:
+        raise RuntimeError("пустое имя профиля")
+    if (
+        not _PROFILE_NAME_RE.fullmatch(clean)
+        or clean in {".", ".."}
+        or clean[0] in ".-"
+        or clean[-1] in ". "
+    ):
+        raise RuntimeError(
+            f"недопустимое имя профиля {name!r}: разрешены буквы, цифры, пробел, "
+            "точка, дефис и «_»; пути, «..», ведущие «.»/«-» и точка на конце запрещены"
+        )
+    if clean.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+        raise RuntimeError(f"{clean!r} — зарезервированное имя Windows, выбери другое")
+    return clean
+
+
+def profile_dir_name(name: str) -> str:
+    """Каталог профиля = ASCII-слаг + хэш точного имени.
+
+    Хэш разделяет «Work» и «work», «Trailing.» и «Trailing»: иначе Windows сводит
+    их в один каталог, и cookies/история разных персон смешиваются.
+    """
+    ascii_name = unicodedata.normalize("NFKD", name.lower().translate(_PROFILE_TRANSLIT))
+    ascii_name = ascii_name.encode("ascii", "ignore").decode("ascii")
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", ascii_name).strip("-_")[:32] or "profile"
+    return f"{slug}-{hashlib.sha256(name.encode('utf-8')).hexdigest()[:10]}"
+
 
 @dataclass
 class Profile:
-    """Профиль: папка cookies/history, порт SOCKS и отпечаток браузера."""
+    """Профиль: постоянная папка cookies/history, порт SOCKS и Sticky-отпечаток железа."""
 
     name: str
     port: int = PROFILE_PORT_BASE
-    webrtc: str = "block"
-    #: Шум canvas по умолчанию выключен: тесты отпечатка (browserscan, pixelscan)
-    #: читают его именно как «Masking detected» — стабильный canvas выглядит
-    #: честнее, чем подмешанный шум. Включается пунктом 2 в меню отпечатка.
+    #: spoof (C++ IP-спуфинг на exit_ip — живой API, ноль утечек), block (вырезать API), open
+    webrtc: str = "spoof"
+    #: Шум canvas по умолчанию выключен: тесты отпечатка (browserscan, pixelscan, creepjs)
+    #: читают случайный шум как «Masking detected».
     noise: str = "off"
     resolution: tuple[int, int] = BROWSER_SCREEN
-    #: ОС платформы по умолчанию — windows: она совпадает с реальной машиной
-    #: оператора и даёт обычные ANGLE/D3D11 строки WebGL вместо старых Linux-GPU.
     os_platform: str = "windows"
     created: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d %H:%M"))
-    data_dir: str = ""
+    #: Sticky-параметры железа (сохраняются на профиль, чтобы куки + железо не менялись!)
+    seed: str = field(default_factory=lambda: secrets.token_hex(8))
+    webgl_vendor: str = ""
+    webgl_renderer: str = ""
+    cores: int = 0
+    cookie_file: str = ""
 
     def user_data_dir(self) -> Path:
-        return Path(self.data_dir) if self.data_dir else PROFILES_DIR / self.name
+        """Папка всегда внутри PROFILES_DIR: data_dir из profiles.json не исполняется."""
+        target = PROFILES_DIR / profile_dir_name(self.name)
+        legacy = PROFILES_DIR / self.name
+        if not target.exists() and legacy.is_dir():
+            try:
+                validate_profile_name(self.name)
+                legacy.rename(target)
+            except (OSError, RuntimeError):
+                pass
+        return target
+
+    def ensure_hardware(self) -> None:
+        from mirrorwaf.geo_persona import select_hardware_preset
+
+        hw = select_hardware_preset(
+            self.os_platform or DEFAULT_PLATFORM,
+            seed=self.seed or self.name,
+            explicit_webgl=(self.webgl_vendor, self.webgl_renderer) if (self.webgl_vendor and self.webgl_renderer) else None,
+            explicit_cores=self.cores or None,
+        )
+        self.seed = hw.seed
+        self.webgl_vendor = hw.webgl_vendor
+        self.webgl_renderer = hw.webgl_renderer
+        self.cores = hw.cores
 
     def summary(self) -> str:
-        os_name = self.os_platform or "авто"
+        os_name = self.os_platform or "windows"
+        wrtc = {"spoof": "C++ спуф", "block": "вырезан", "open": "открыт"}.get(self.webrtc, self.webrtc)
+        gpu_short = self.webgl_renderer.split(",")[1].strip()[:24] if "," in self.webgl_renderer else (self.webgl_renderer[:24] or "auto GPU")
         return (
-            f"{self.resolution[0]}x{self.resolution[1]}, {os_name}, "
-            f"WebRTC {'закрыт' if self.webrtc == 'block' else 'открыт'}, "
-            f"шум {'вкл' if self.noise == 'on' else 'выкл'}"
+            f"{self.resolution[0]}x{self.resolution[1]}, {os_name}, {self.cores or '?'}c, "
+            f"{gpu_short}, WebRTC {wrtc}"
         )
 
 
@@ -3702,37 +4610,50 @@ def load_profiles() -> dict[str, Profile]:
     except (OSError, ValueError):
         return {}
     result: dict[str, Profile] = {}
-    for name, data in (raw.get("profiles") or {}).items():
+    for raw_name, data in (raw.get("profiles") or {}).items():
         if not isinstance(data, dict):
             continue
         try:
-            result[name] = Profile(
+            name = validate_profile_name(raw_name)
+            if name in result:
+                continue
+            prof = Profile(
                 name=name,
                 port=int(data.get("port") or PROFILE_PORT_BASE),
-                webrtc=str(data.get("webrtc") or "block"),
+                webrtc=str(data.get("webrtc") or "spoof"),
                 noise=str(data.get("noise") or "off"),
                 resolution=tuple(int(value) for value in (data.get("resolution") or BROWSER_SCREEN)),
                 os_platform=str(data.get("os") or "windows"),
                 created=str(data.get("created") or ""),
-                data_dir=str(data.get("user_data_dir") or ""),
+                seed=str(data.get("seed") or secrets.token_hex(8)),
+                webgl_vendor=str(data.get("webgl_vendor") or ""),
+                webgl_renderer=str(data.get("webgl_renderer") or ""),
+                cores=int(data.get("cores") or 0),
+                cookie_file=str(data.get("cookie_file") or ""),
             )
-        except (TypeError, ValueError):
+            prof.ensure_hardware()
+            result[name] = prof
+        except (RuntimeError, TypeError, ValueError):
             continue
     return result
 
 
 def save_profiles(profiles: dict[str, Profile]) -> None:
     payload = {
-        "version": 1,
+        "version": 3,
         "profiles": {
             name: {
                 "port": profile.port,
-                "user_data_dir": str(profile.user_data_dir()),
                 "webrtc": profile.webrtc,
                 "noise": profile.noise,
                 "resolution": list(profile.resolution),
                 "os": profile.os_platform,
                 "created": profile.created,
+                "seed": profile.seed,
+                "webgl_vendor": profile.webgl_vendor,
+                "webgl_renderer": profile.webgl_renderer,
+                "cores": profile.cores,
+                "cookie_file": profile.cookie_file,
             }
             for name, profile in profiles.items()
         },
@@ -3757,39 +4678,127 @@ def profile_port(profiles: dict[str, Profile], name: str) -> int:
 
 
 def ensure_profile(name: str, profiles: dict[str, Profile]) -> Profile:
-    """Профиль по имени: создаёт папку cookies и запись в profiles.json."""
+    """Профиль по имени: создаёт папку cookies, фиксирует Sticky-железо и пишет profiles.json."""
+    name = validate_profile_name(name)
     if name in profiles:
         profile = profiles[name]
     else:
         profile = Profile(name=name, port=profile_port(profiles, name))
+        profile.ensure_hardware()
         profiles[name] = profile
     profile.user_data_dir().mkdir(parents=True, exist_ok=True)
     save_profiles(profiles)
     return profile
 
 
-def profile_launch_options(profile: Profile) -> dict[str, Any]:
-    """Параметры Camoufox из профиля: постоянная папка и подмена отпечатков.
+def _legacy_profile_claimed(name: str, profiles: dict[str, Profile]) -> bool:
+    """Есть ли другой профиль, чьё имя Windows считает тем же каталогом."""
+    key = name.casefold().rstrip(" .")
+    return any(other.casefold().rstrip(" .") == key for other in profiles)
 
-    ``persistent_context``/``user_data_dir`` разбирает сам Camoufox, поэтому они
-    в белом списке фильтра: иначе папка молча игнорировалась бы.
+
+def delete_profile(profiles: dict[str, Profile], name: str) -> None:
+    """Удаляет профиль из реестра и его папку браузера: cookies и история стираются.
+
+    Легаси-каталог без хэш-суффикса трогаем только когда на него не претендует
+    другой профиль (Windows не различает «Work» и «work»).
     """
-    from camoufox.fingerprints import Screen
+    if name not in profiles:
+        raise RuntimeError(f"профиля {name!r} нет")
+    profiles.pop(name)
+    save_profiles(profiles)
+    targets = [PROFILES_DIR / profile_dir_name(name)]
+    try:
+        legacy_name = validate_profile_name(name)
+    except RuntimeError:
+        legacy_name = ""
+    if legacy_name and not _legacy_profile_claimed(legacy_name, profiles):
+        targets.append(PROFILES_DIR / legacy_name)
+    removed = False
+    for path in targets:
+        if path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+            removed = True
+    if removed:
+        console.print(f"[dim]папка профиля {name!r} удалена[/dim]")
 
+
+def rename_profile(
+    profiles: dict[str, Profile], profile: Profile, new_name: str
+) -> Profile:
+    """Переименовывает профиль и его папку: cookies и история переезжают вместе с ним."""
+    new_name = validate_profile_name(new_name)
+    old_name = profile.name
+    if new_name == old_name:
+        return profile
+    if new_name in profiles:
+        raise RuntimeError(f"профиль {new_name!r} уже существует")
+    old_dir = PROFILES_DIR / profile_dir_name(old_name)
+    new_dir = PROFILES_DIR / profile_dir_name(new_name)
+    if old_dir.is_dir() and not new_dir.exists():
+        try:
+            old_dir.rename(new_dir)
+        except OSError as exc:
+            raise RuntimeError(f"не удалось переименовать папку профиля: {exc}") from exc
+    profiles.pop(old_name, None)
+    profile.name = new_name
+    profiles[new_name] = profile
+    save_profiles(profiles)
+    return profile
+
+
+def clone_profile(
+    profiles: dict[str, Profile], source: Profile, new_name: str
+) -> Profile:
+    """Копия настроек профиля без cookies и истории: новая папка и новое Sticky-железо.
+
+    Копировать cookie-файл нельзя: один файл — один аккаунт, иначе клоны
+    связывают персоны между собой.
+    """
+    new_name = validate_profile_name(new_name)
+    if new_name in profiles:
+        raise RuntimeError(f"профиль {new_name!r} уже существует")
+    twin = Profile(
+        name=new_name,
+        port=profile_port(profiles, new_name),
+        webrtc=source.webrtc,
+        noise=source.noise,
+        resolution=source.resolution,
+        os_platform=source.os_platform,
+    )
+    twin.ensure_hardware()
+    twin.user_data_dir().mkdir(parents=True, exist_ok=True)
+    profiles[new_name] = twin
+    save_profiles(profiles)
+    return twin
+
+
+def profile_launch_options(profile: Profile, *, hw: Any | None = None) -> dict[str, Any]:
+    """Параметры Camoufox из профиля: постоянная папка, Sticky-железо и подмена отпечатков."""
+    from camoufox.fingerprints import Screen
+    from mirrorwaf.geo_persona import select_hardware_preset
+
+    profile.ensure_hardware()
+    if hw is None:
+        hw = select_hardware_preset(
+            profile.os_platform or DEFAULT_PLATFORM,
+            seed=profile.seed,
+            explicit_webgl=(profile.webgl_vendor, profile.webgl_renderer),
+            explicit_cores=profile.cores,
+        )
     width, height = profile.resolution
+    win_w, win_h = hw.window_size((width, height))
     options: dict[str, Any] = {
         "persistent_context": True,
         "user_data_dir": str(profile.user_data_dir()),
         "screen": Screen(
             min_width=width, max_width=width, min_height=height, max_height=height
         ),
-        "window": (width, height),
+        "window": (win_w, win_h),
+        "os": hw.os_platform,
+        "webgl_config": hw.webgl_pair(),
     }
-    if profile.os_platform:
-        options["os"] = profile.os_platform
     if profile.noise == "on":
-        # Camoufox умеет шум canvas; audio:seed он удаляет сам («звук как в
-        # стоковом Firefox»), поэтому пункт про звук в меню честно так и назван.
         options["canvas_noise"] = 0.06
         options["humanize"] = True
     if profile.webrtc == "block":
@@ -3797,29 +4806,65 @@ def profile_launch_options(profile: Profile) -> dict[str, Any]:
     return options
 
 
-def fingerprint_menu(profile: Profile, profiles: dict[str, Profile]) -> None:
-    """Четыре пункта отпечатка: WebRTC, шум canvas/audio, разрешение, ОС."""
+def cookie_file_owner(profiles: dict[str, Profile], cookie_path: str, *, exclude: str = "") -> str | None:
+    """Имя другого профиля, к которому уже привязан этот же файл cookies.
+
+    Один файл cookies = один аккаунт: привязка его ко второй персоне связывает
+    аккаунты на площадках сильнее любого отпечатка браузера.
+    """
+    if not cookie_path:
+        return None
+    try:
+        target = Path(cookie_path).expanduser().resolve()
+    except OSError:
+        target = Path(cookie_path)
+    for name, candidate in profiles.items():
+        if name == exclude or not candidate.cookie_file:
+            continue
+        try:
+            bound = Path(candidate.cookie_file).expanduser().resolve()
+        except OSError:
+            bound = Path(candidate.cookie_file)
+        if bound == target:
+            return name
+    return None
+
+
+def fingerprint_menu(profile: Profile, profiles: dict[str, Profile]) -> bool:
+    """Настройка профиля: отпечаток, cookies, переименование, клон и удаление.
+
+    Возвращает True, если профиль удалён: вызывающий не должен брать его в запуск.
+    """
     while True:
+        profile.ensure_hardware()
+        wrtc_label = {"spoof": "C++ спуф на IP выхода (рекомендуется)", "block": "вырезан (--paranoid)", "open": "открыт"}.get(profile.webrtc, profile.webrtc)
         grid = Table.grid(padding=(0, 2))
         grid.add_column(style="bold cyan", no_wrap=True)
         grid.add_column()
-        grid.add_row("1", f"WebRTC: [bold]{'закрыт' if profile.webrtc == 'block' else 'открыт'}[/bold]")
+        grid.add_row("1", f"WebRTC: [bold]{wrtc_label}[/bold]")
         grid.add_row("2", f"Canvas шум: [bold]{'включён' if profile.noise == 'on' else 'выключен'}[/bold]"
-                          " [dim](звук — как в стоковом Firefox)[/dim]")
+                          " [dim](выкл = 0 флагов Masking detected)[/dim]")
         grid.add_row("3", f"Разрешение: [bold]{profile.resolution[0]}x{profile.resolution[1]}[/bold]")
-        grid.add_row("4", f"ОС платформа: [bold]{profile.os_platform or 'авто'}[/bold]")
+        grid.add_row("4", f"ОС платформа: [bold]{profile.os_platform or 'windows'}[/bold]")
+        grid.add_row("5", f"Cookies файл: [bold]{profile.cookie_file or 'не задан'}[/bold] [dim](JSON / Netscape cookies.txt)[/dim]")
+        grid.add_row("6", f"Sticky-железо: [bold]{profile.cores}c · {profile.webgl_renderer[:42]}[/bold] [dim](перегенерировать)[/dim]")
+        grid.add_row("7", "переименовать профиль [dim](папка cookies переедет)[/dim]")
+        grid.add_row("8", "клонировать настройки [dim](без cookies и истории)[/dim]")
+        grid.add_row("9", "удалить профиль [bold red](необратимо, с cookies)[/bold red]")
         grid.add_row("", f"[dim]{profile.name}: {profile.user_data_dir()} · порт {profile.port}[/dim]")
         console.print(Panel(grid, title=f"[bold]профиль {profile.name}[/bold]", border_style="cyan", padding=(0, 1)))
         try:
-            answer = Prompt.ask("1-4, Enter — готово", default="", console=console)
+            answer = Prompt.ask("1-9, Enter — готово", default="", console=console)
         except EOFError:
-            return
+            return False
         word = answer.strip().lower()
         if word in ("", "0", "q"):
             save_profiles(profiles)
-            return
+            return False
         if word == "1":
-            profile.webrtc = "open" if profile.webrtc == "block" else "block"
+            cycle = ("spoof", "block", "open")
+            idx = cycle.index(profile.webrtc) if profile.webrtc in cycle else 0
+            profile.webrtc = cycle[(idx + 1) % len(cycle)]
         elif word == "2":
             profile.noise = "off" if profile.noise == "on" else "on"
         elif word == "3":
@@ -3827,17 +4872,87 @@ def fingerprint_menu(profile: Profile, profiles: dict[str, Profile]) -> None:
             index = RESOLUTION_CHOICES.index(current) if current in RESOLUTION_CHOICES else 0
             profile.resolution = RESOLUTION_CHOICES[(index + 1) % len(RESOLUTION_CHOICES)]
         elif word == "4":
-            choices = ("",) + PLATFORM_CHOICES
-            index = choices.index(profile.os_platform) if profile.os_platform in choices else 0
-            profile.os_platform = choices[(index + 1) % len(choices)]
+            index = PLATFORM_CHOICES.index(profile.os_platform) if profile.os_platform in PLATFORM_CHOICES else 0
+            profile.os_platform = PLATFORM_CHOICES[(index + 1) % len(PLATFORM_CHOICES)]
+            # При смене ОС сразу подбираем согласованный GPU под новую ОС!
+            profile.webgl_vendor = ""
+            profile.webgl_renderer = ""
+            profile.ensure_hardware()
+        elif word == "5":
+            raw_path = Prompt.ask("Путь к файлу cookies (пусто — очистить)", default="", console=console).strip().strip('"')
+            if not raw_path:
+                profile.cookie_file = ""
+            elif Path(raw_path).is_file():
+                owner = cookie_file_owner(profiles, raw_path, exclude=profile.name)
+                if owner:
+                    console.print(
+                        f"[red]Файл cookies уже привязан к профилю {owner!r}: один файл — "
+                        "один аккаунт, иначе персоны связываются. Возьми отдельный экспорт.[/red]"
+                    )
+                else:
+                    profile.cookie_file = str(Path(raw_path).expanduser().resolve())
+                    console.print(f"[green]Cookies привязаны к профилю:[/green] {profile.cookie_file}")
+            else:
+                console.print(f"[yellow]Файл не найден: {raw_path}[/yellow]")
+        elif word == "6":
+            profile.seed = secrets.token_hex(8)
+            profile.webgl_vendor = ""
+            profile.webgl_renderer = ""
+            profile.cores = 0
+            profile.ensure_hardware()
+        elif word == "7":
+            try:
+                new_name = Prompt.ask("новое имя профиля", default="", console=console).strip()
+            except EOFError:
+                return False
+            if not new_name:
+                continue
+            try:
+                profile = rename_profile(profiles, profile, new_name)
+            except RuntimeError as exc:
+                console.print(f"[red]{exc}[/red]")
+                continue
+            console.print(f"[green]профиль переименован:[/green] {profile.name}")
+        elif word == "8":
+            try:
+                new_name = Prompt.ask("имя клона", default="", console=console).strip()
+            except EOFError:
+                return False
+            if not new_name:
+                continue
+            try:
+                twin = clone_profile(profiles, profile, new_name)
+            except RuntimeError as exc:
+                console.print(f"[red]{exc}[/red]")
+                continue
+            console.print(
+                f"[green]клон создан:[/green] {twin.name} — настройки скопированы, "
+                "cookies и история пустые"
+            )
+            continue
+        elif word == "9":
+            confirmed = Prompt.ask(
+                f"удалить профиль {profile.name!r} вместе с cookies? (y/N)",
+                default="n",
+                console=console,
+            )
+            if not confirmed.strip().lower().startswith("y"):
+                continue
+            try:
+                delete_profile(profiles, profile.name)
+            except RuntimeError as exc:
+                console.print(f"[red]{exc}[/red]")
+                continue
+            console.print(f"[green]профиль удалён:[/green] {profile.name}")
+            return True
         else:
-            console.print("[yellow]нужна цифра 1-4 или Enter[/yellow]")
+            console.print("[yellow]нужна цифра 1-9 или Enter[/yellow]")
             continue
         save_profiles(profiles)
 
 
 def profiles_menu(profiles: dict[str, Profile]) -> Profile | None:
-    """Список профилей: цифра — выбрать, N — новый, Enter — без профиля."""
+    """Список профилей: цифра — выбрать, N — новый, D/R/C + номер — удалить/переименовать/клонировать."""
     while True:
         grid = Table.grid(padding=(0, 2))
         grid.add_column(style="bold cyan", no_wrap=True)
@@ -3847,10 +4962,13 @@ def profiles_menu(profiles: dict[str, Profile]) -> Profile | None:
         for index, name in enumerate(names, 1):
             grid.add_row(str(index), name, profiles[name].summary())
         grid.add_row("N", "новый профиль", "своя папка cookies и свой отпечаток")
+        grid.add_row("D номер", "удалить профиль", "вместе с cookies и историей")
+        grid.add_row("R номер", "переименовать", "папка cookies переезжает")
+        grid.add_row("C номер", "клонировать", "настройки без cookies и истории")
         grid.add_row("Enter", "без профиля", "чистый браузер, cookies не сохраняются")
         console.print(Panel(grid, title="[bold]профили[/bold]", border_style="cyan", padding=(0, 1)))
         try:
-            answer = Prompt.ask("номер профиля или N", default="", console=console)
+            answer = Prompt.ask("номер профиля, N или D/R/C номер", default="", console=console)
         except EOFError:
             return None
         word = answer.strip()
@@ -3863,13 +4981,70 @@ def profiles_menu(profiles: dict[str, Profile]) -> Profile | None:
                 return None
             if not name:
                 continue
-            profile = ensure_profile(name, profiles)
+            try:
+                profile = ensure_profile(name, profiles)
+            except RuntimeError as exc:
+                console.print(f"[red]{exc}[/red]")
+                continue
             if Prompt.ask("настроить отпечаток сейчас? (y/N)", default="n", console=console).lower().startswith("y"):
-                fingerprint_menu(profile, profiles)
+                if fingerprint_menu(profile, profiles):
+                    continue
             return profile
+        parts = word.split()
+        if len(parts) == 2 and parts[0].lower() in ("d", "r", "c") and parts[1].isdigit():
+            index = int(parts[1])
+            if not 1 <= index <= len(names):
+                console.print("[yellow]нет профиля с таким номером[/yellow]")
+                continue
+            target = profiles[names[index - 1]]
+            action = parts[0].lower()
+            if action == "d":
+                confirmed = Prompt.ask(
+                    f"удалить профиль {target.name!r} вместе с cookies? (y/N)",
+                    default="n",
+                    console=console,
+                )
+                if not confirmed.strip().lower().startswith("y"):
+                    continue
+                try:
+                    delete_profile(profiles, target.name)
+                except RuntimeError as exc:
+                    console.print(f"[red]{exc}[/red]")
+                    continue
+                console.print(f"[green]профиль удалён:[/green] {target.name}")
+            elif action == "r":
+                try:
+                    new_name = Prompt.ask("новое имя профиля", default="", console=console).strip()
+                except EOFError:
+                    return None
+                if not new_name:
+                    continue
+                try:
+                    renamed = rename_profile(profiles, target, new_name)
+                except RuntimeError as exc:
+                    console.print(f"[red]{exc}[/red]")
+                    continue
+                console.print(f"[green]профиль переименован:[/green] {renamed.name}")
+            else:
+                try:
+                    new_name = Prompt.ask("имя клона", default="", console=console).strip()
+                except EOFError:
+                    return None
+                if not new_name:
+                    continue
+                try:
+                    twin = clone_profile(profiles, target, new_name)
+                except RuntimeError as exc:
+                    console.print(f"[red]{exc}[/red]")
+                    continue
+                console.print(
+                    f"[green]клон создан:[/green] {twin.name} — настройки скопированы, "
+                    "cookies и история пустые"
+                )
+            continue
         if word.isdigit() and 1 <= int(word) <= len(names):
             return profiles[names[int(word) - 1]]
-        console.print("[yellow]нужен номер из списка, N или Enter[/yellow]")
+        console.print("[yellow]нужен номер из списка, N, D/R/C номер или Enter[/yellow]")
 
 
 def resolve_profile(args: argparse.Namespace) -> Profile | None:
@@ -3882,7 +5057,9 @@ def resolve_profile(args: argparse.Namespace) -> Profile | None:
     if name:
         profile = ensure_profile(name, profiles)
         if getattr(args, "profile_menu", False) and interactive:
-            fingerprint_menu(profile, profiles)
+            if fingerprint_menu(profile, profiles):
+                console.print("[yellow]профиль удалён из меню: запуск продолжится без него[/yellow]")
+                profile = None
     elif interactive and (getattr(args, "profile_menu", False) or profiles):
         profile = profiles_menu(profiles)
     ACTIVE_PROFILE = profile
@@ -3893,42 +5070,206 @@ def resolve_profile(args: argparse.Namespace) -> Profile | None:
     return profile
 
 
+def _inject_cookies_into_page_context(page: Any, cookie_path_str: str | None) -> int:
+    """Импортирует cookies в контекст уже созданной страницы (работает и для Browser, и для BrowserContext)."""
+    if not cookie_path_str:
+        return 0
+    path = Path(cookie_path_str)
+    if not path.is_file():
+        return 0
+    try:
+        from mirrorwaf.geo_persona import parse_cookies_file
+
+        cookies = parse_cookies_file(path)
+        if not cookies:
+            return 0
+        ctx = getattr(page, "context", None)
+        if ctx is not None and hasattr(ctx, "add_cookies"):
+            ctx.add_cookies(cookies)
+            return len(cookies)
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[yellow]импорт cookies ({path.name}): {exc}[/yellow]")
+    return 0
+
+
 def launch_browser(
     target_url: str,
     socks_port: int,
     timezone_name: str,
     locale: str,
     headless: bool = False,
-    block_webrtc: bool = True,
+    block_webrtc: bool = False,
+    *,
+    isolated: bool = False,
+    ephemeral: bool = False,
+    paranoid: bool = False,
+    exit_ip: str = "",
+    country_code: str = "",
+    latitude: float | None = None,
+    longitude: float | None = None,
+    cookies_path: str | None = None,
 ) -> bool:
-    """Открывает стерильный Camoufox на target_url через локальный Xray.
+    """Открывает Camoufox в одном из двух режимов:
 
-    Таймзона и язык выхода, целое разрешение 1920x1080 и закрытый WebRTC —
-    всё выставляется до открытия окна: в защищённый сайт заходишь уже чистым.
+    1. **Стерильный [Geo-Resident]** (``isolated=False``): максимум мимикрии под реального
+       местного жителя (Geo-Persona 65+ стран, живой C++ WebRTC-спуфинг на exit_ip,
+       OS-согласованный Sticky GPU, реалистичная панель задач, 0 антифрод-артефактов).
+    2. **Изолированный [Isolated Sandbox]** (``isolated=True`` / ``ephemeral=True``): вся чистота
+       Geo-Resident + SOCKS5 Kill-Switch + очистка env/TEMP + Win32 Job Object (KILL_ON_JOB_CLOSE
+       с реальной привязкой дерева процессов Firefox) + мгновенное крипто-затирание SQLite БД
+       при закрытии окна. Флаг ``--paranoid`` дополнительно вырезает WebRTC/Beacon/Geo.
     """
     try:
+        from camoufox.fingerprints import Screen
         from camoufox.sync_api import Camoufox
     except ImportError:
-        console.print(
-            Panel(
-                "[yellow]Антидетект-браузер не установлен.[/yellow]\n\n"
-                "  uv sync --extra browser\n"
-                "  uv run python -m camoufox fetch\n\n"
-                "[dim]Это скачает Camoufox (Firefox с правкой отпечатков, ~90 МБ).[/dim]",
-                title="браузер",
-                border_style="yellow",
-            )
-        )
-        return False
+        if sys.stdin.isatty():
+            from mirrorwaf.bootstrap import install_camoufox_one_click
+            from rich.prompt import Confirm
 
-    width, height = BROWSER_SCREEN
-    options = build_browser_options(socks_port, timezone_name, locale, headless)
+            console.print("[yellow]Антидетект-браузер Camoufox ещё не скачан (~90 МБ).[/yellow]")
+            if Confirm.ask("Скачать и установить Camoufox автоматически в 1 клик?", default=True, console=console):
+                if install_camoufox_one_click(console, ROOT):
+                    from camoufox.fingerprints import Screen
+                    from camoufox.sync_api import Camoufox
+                else:
+                    return False
+            else:
+                return False
+        else:
+            console.print(
+                Panel(
+                    "[yellow]Антидетект-браузер не установлен.[/yellow]\n\n"
+                    "  uv sync --extra browser\n"
+                    "  uv run python -m camoufox fetch",
+                    title="браузер",
+                    border_style="yellow",
+                )
+            )
+            return False
+
+    from mirrorwaf.browser_isolation import wait_until_browser_closed
+
+    eff_cookies = cookies_path or (ACTIVE_PROFILE.cookie_file if ACTIVE_PROFILE else "")
+    if eff_cookies and ACTIVE_PROFILE is not None:
+        owner = cookie_file_owner(load_profiles(), eff_cookies, exclude=ACTIVE_PROFILE.name)
+        if owner:
+            raise RuntimeError(
+                f"файл cookies {eff_cookies} уже привязан к профилю {owner!r}: один файл — "
+                "один аккаунт, иначе площадки свяжут персоны. Возьми отдельный экспорт"
+            )
+
+    if isolated or ephemeral:
+        from mirrorwaf.audit_render import render_isolation_audit
+        from mirrorwaf.browser_isolation import IsolatedBrowserSession, TunnelKillSwitchError
+        from mirrorwaf.models import IsolationMode, IsolationPolicy
+
+        width, height = ACTIVE_PROFILE.resolution if ACTIVE_PROFILE else BROWSER_SCREEN
+        os_plat = (ACTIVE_PROFILE.os_platform if ACTIVE_PROFILE and ACTIVE_PROFILE.os_platform else DEFAULT_PLATFORM)
+        hard_block_wrtc = bool(paranoid or block_webrtc or (ACTIVE_PROFILE and ACTIVE_PROFILE.webrtc == "block"))
+        policy = IsolationPolicy(
+            mode=IsolationMode.EPHEMERAL if ephemeral else IsolationMode.PERSISTENT_HARDENED,
+            socks_port=socks_port,
+            block_webrtc=hard_block_wrtc,
+            paranoid=paranoid,
+            os_platform=os_plat,
+            resolution=(width, height),
+            locale=locale or "en-US",
+            country_code=country_code,
+            timezone_name=timezone_name or "UTC",
+            exit_ip=exit_ip,
+            latitude=latitude,
+            longitude=longitude,
+            hardware_seed=(ACTIVE_PROFILE.seed if ACTIVE_PROFILE else ""),
+            webgl_vendor=(ACTIVE_PROFILE.webgl_vendor if ACTIVE_PROFILE else ""),
+            webgl_renderer=(ACTIVE_PROFILE.webgl_renderer if ACTIVE_PROFILE else ""),
+            cores=(ACTIVE_PROFILE.cores if ACTIVE_PROFILE and ACTIVE_PROFILE.cores else None),
+        )
+        profile_name = None if ephemeral else (ACTIVE_PROFILE.name if ACTIVE_PROFILE else "default-hardened")
+        try:
+            with IsolatedBrowserSession(
+                policy,
+                base_dir=RUNTIME_DIR / "isolated_sessions",
+                profile_name=profile_name,
+            ) as sess:
+                if sess.audit:
+                    render_isolation_audit(console, sess.audit)
+                options = sess.build_camoufox_kwargs(headless=headless)
+                options["screen"] = Screen(
+                    min_width=width, max_width=width, min_height=height, max_height=height
+                )
+                options = filter_launch_options(options)
+                mode_label = (
+                    "PARANOID + EPHEMERAL"
+                    if (paranoid and ephemeral)
+                    else ("EPHEMERAL (затирание при выходе)" if ephemeral else "HARDENED SANDBOX")
+                )
+                wrtc_str = "вырезан (--paranoid)" if hard_block_wrtc else "C++ спуф на exit IP"
+                console.print(
+                    f"[cyan]Изолированный Camoufox [{mode_label}]:[/cyan] "
+                    f"{width}x{height} ({os_plat}), гео {country_code or locale}, таймзона {policy.timezone_name}, "
+                    f"WebRTC: {wrtc_str}"
+                )
+                saved_env = dict(os.environ)
+                try:
+                    os.environ.clear()
+                    os.environ.update(sess.env)
+                    with warnings.catch_warnings(record=True) as captured:
+                        warnings.simplefilter("always")
+                        with Camoufox(**options) as browser:
+                            sess.job_guard.assign_new_descendants(baseline_pids=sess.baseline_pids)
+                            page = browser.new_page()
+                            loaded_c = _inject_cookies_into_page_context(page, eff_cookies)
+                            if loaded_c:
+                                console.print(f"[dim]импортировано cookies: {loaded_c}[/dim]")
+                            page.goto(target_url, wait_until="domcontentloaded")
+                            if not headless:
+                                console.print(
+                                    f"[dim]изолированный браузер открыт (Job Object: {len(sess.job_guard.assigned_pids)} PID); "
+                                    "закрой окно браузера или нажми Ctrl+C[/dim]"
+                                )
+                                wait_until_browser_closed(
+                                    browser,
+                                    page=page,
+                                    job_guard=sess.job_guard,
+                                    baseline_pids=sess.baseline_pids,
+                                )
+                finally:
+                    os.environ.clear()
+                    os.environ.update(saved_env)
+                for message in dict.fromkeys(str(item.message).splitlines()[0] for item in captured):
+                    console.print(f"[dim]camoufox: {message}[/dim]")
+            if ephemeral:
+                console.print(
+                    f"[green]Ephemeral-сессия уничтожена (затёрто чувствительных БД: {sess.wiped_files})[/green]"
+                )
+            return True
+        except TunnelKillSwitchError as exc:
+            console.print(f"[bold red]{exc}[/bold red]")
+            return False
+        except Exception as exc:
+            console.print(f"[bold red]изолированный браузер не запустился:[/bold red] {type(exc).__name__}: {exc}")
+            return False
+
+    width, height = ACTIVE_PROFILE.resolution if ACTIVE_PROFILE else BROWSER_SCREEN
+    options = build_browser_options(
+        socks_port,
+        timezone_name,
+        locale,
+        headless,
+        exit_ip=exit_ip,
+        country_code=country_code,
+        latitude=latitude,
+        longitude=longitude,
+    )
     if block_webrtc:
         options["block_webrtc"] = True
+        options["firefox_user_prefs"]["media.peerconnection.enabled"] = False
     options = filter_launch_options(options)
+    wrtc_label = "вырезан" if options.get("block_webrtc") else "C++ спуф на IP выхода"
     console.print(
-        f"[dim]Camoufox: окно {width}x{height}, экран {width}x{height}, "
-        f"таймзона {timezone_name}, язык {locale}, WebRTC {'закрыт' if block_webrtc else 'открыт'}[/dim]"
+        f"[cyan]Geo-Resident Camoufox:[/cyan] экран {width}x{height} ({options.get('os', DEFAULT_PLATFORM)}), "
+        f"гео {country_code or locale}, таймзона {timezone_name}, локали {options.get('locale')}, WebRTC: {wrtc_label}"
     )
     captured: list[warnings.WarningMessage] = []
     try:
@@ -3936,14 +5277,13 @@ def launch_browser(
             warnings.simplefilter("always")
             with Camoufox(**options) as browser:
                 page = browser.new_page()
+                loaded_c = _inject_cookies_into_page_context(page, eff_cookies)
+                if loaded_c:
+                    console.print(f"[dim]импортировано cookies: {loaded_c}[/dim]")
                 page.goto(target_url, wait_until="domcontentloaded")
                 if not headless:
-                    console.print("[dim]браузер открыт; Ctrl+C, чтобы закрыть[/dim]")
-                    try:
-                        while True:
-                            time.sleep(3600)
-                    except KeyboardInterrupt:
-                        pass
+                    console.print("[dim]браузер открыт — закрой окно браузера или нажми Ctrl+C[/dim]")
+                    wait_until_browser_closed(browser, page=page)
         for message in dict.fromkeys(str(item.message).splitlines()[0] for item in captured):
             console.print(f"[dim]camoufox: {message}[/dim]")
         return True
@@ -3977,8 +5317,9 @@ SEVERITY_RANK = {"ok": 0, "info": 1, "warn": 2, "alert": 3}
 #: смешивать их в одном списке значит выдавать одно за другое.
 BROWSER_ROW_KEYS = frozenset(
     {
-        "ip", "geo", "timezone", "language", "accept_language", "screen",
-        "webrtc", "media", "noise", "webgl", "fonts", "chain", "ja4",
+        "ip", "geo", "timezone", "language", "accept_language", "intl_geo", "screen",
+        "webrtc", "media", "noise", "webgl", "fonts", "automation", "worker", "lies",
+        "chain", "ja4", "antifraud_score",
     }
 )
 
@@ -4104,6 +5445,42 @@ def stand_url_ready(
     return False, detail
 
 
+def _leak_load_cycles(
+    page: Any,
+    stand_port: int,
+    cycles: int,
+    socks_port: int,
+    exit_ip: str,
+) -> dict[str, Any]:
+    """Утечки под нагрузкой: N перезагрузок стенда, ICE-адреса по циклам и один DNS в конце.
+
+    Повторный сбор ICE показывает, не протекает ли WebRTC после нескольких
+    навигаций; DNS меряется один раз и без кэша — кэш скрыл бы утечку,
+    которая появилась только под нагрузкой.
+    """
+    asked = max(3, min(5, int(cycles or 0)))
+    collected: list[list[str]] = []
+    done = 0
+    for _ in range(asked):
+        since = telemetry_seq(stand_port)
+        try:
+            page.reload(wait_until="domcontentloaded", timeout=60000)
+        except Exception:  # noqa: BLE001 - сбой цикла не отменяет уже собранное
+            break
+        slice_ = wait_telemetry(since, stand_port, timeout=20.0)
+        if not slice_:
+            continue
+        done += 1
+        ips = (slice_.get("browser") or {}).get("webrtc_ips") or []
+        collected.append([str(ip) for ip in ips if ip])
+    return {
+        "cycles_asked": asked,
+        "cycles_done": done,
+        "cycle_ips": collected,
+        "dns": probe_dns_leak(socks_port, exit_ip, fresh=True),
+    }
+
+
 def run_mirror_probe(
     stand_url: str,
     socks_port: int,
@@ -4116,6 +5493,10 @@ def run_mirror_probe(
     browser_peet: dict[str, Any] | None = None,
     failure: dict[str, str] | None = None,
     exit_ip: str = "",
+    country_code: str = "",
+    latitude: float | None = None,
+    longitude: float | None = None,
+    load_cycles: int = 0,
 ) -> dict[str, Any] | None:
     """Headless-прогон «Зеркала»: Camoufox идёт в стенд по VPN-петле и шлёт телеметрию.
 
@@ -4123,6 +5504,8 @@ def run_mirror_probe(
     браузер не поднялся: тогда таблица остаётся без браузерных строк.
     С ``deep=True`` вторая вкладка той же сессии открывает tls.peet.ws и кладёт
     настоящий JA4 браузера в ``browser_peet``.
+    ``load_cycles`` (3–5) включает проверку утечек под нагрузкой и кладёт её
+    результат в ``leak_load`` возвращаемого среза.
     ``failure`` заполняется этапом и текстом причины, чтобы «Зеркало» различило
     «браузер не дошёл» и «телеметрия не пришла» и сказало это в консоли.
     """
@@ -4152,10 +5535,18 @@ def run_mirror_probe(
     since = telemetry_seq(stand_port)
     log_offset = _stand_log_offset()
     options = build_browser_options(
-        socks_port, timezone_name, locale, headless=True, exit_ip=exit_ip
+        socks_port,
+        timezone_name,
+        locale,
+        headless=True,
+        exit_ip=exit_ip,
+        country_code=country_code,
+        latitude=latitude,
+        longitude=longitude,
     )
     if block_webrtc:
         options["block_webrtc"] = True
+        options["firefox_user_prefs"]["media.peerconnection.enabled"] = False
     options = filter_launch_options(options)
     try:
         with Camoufox(**options) as browser:
@@ -4172,6 +5563,10 @@ def run_mirror_probe(
                 failure.update(stage="goto", detail=detail)
                 return None
             data = wait_telemetry(since, stand_port, timeout)
+            if data is not None and load_cycles > 0:
+                data["leak_load"] = _leak_load_cycles(
+                    page, stand_port, load_cycles, socks_port, exit_ip
+                )
             if deep:
                 browser_page = browser.new_page()
                 captured = peet_from_page(browser_page)
@@ -4354,8 +5749,21 @@ def build_ray_rows(
     else:
         rows.append(RayRow("accept_language", "Accept-Language", "не измерено", "заголовок = navigator.languages"))
 
-    # 5. Экран
-    width, height = BROWSER_SCREEN
+    # 4c. Intl-локаль и форматирование чисел/дат (проверка «реально в стране выхода»)
+    if measured:
+        intl_title = _verdict_title(verdicts, "intl_geo")
+        rows.append(
+            RayRow(
+                "intl_geo", "Intl / формат локали",
+                intl_title or "не передано",
+                f"Intl согласован с {expected_lang}",
+                _severity_status(worst.get("intl_geo"), bool(browser.get("extended"))),
+            )
+        )
+
+    # 5. Экран (сравниваем с активным профилем, а не захардкоженным 1920x1080)
+    expected_screen = ACTIVE_PROFILE.resolution if ACTIVE_PROFILE is not None else BROWSER_SCREEN
+    width, height = expected_screen
     screen = browser.get("screen") or {}
     if screen:
         def _whole(value: Any) -> Any:
@@ -4366,9 +5774,15 @@ def build_ray_rows(
 
         size = (_whole(screen.get("width")), _whole(screen.get("height")))
         fact_screen = f"{size[0]}x{size[1]}" + (", целые" if screen.get("uniform") else ", дробные")
-        status = "ok" if size == BROWSER_SCREEN and screen.get("uniform") else "alert"
+        if screen.get("outer_height") and screen.get("avail_height"):
+            fact_screen += f" · окно {int(screen['outer_height'])}≤{int(screen['avail_height'])}"
+        screen_sev = worst.get("screen")
+        if size == expected_screen and screen.get("uniform"):
+            status = "warn" if screen_sev == "warn" else ("alert" if screen_sev == "alert" else "ok")
+        else:
+            status = "alert"
         rows.append(
-            RayRow("screen", "Экран", fact_screen, f"{width}x{height}, целые пиксели", status,
+            RayRow("screen", "Экран", fact_screen, f"{width}x{height}, целые, окно ≤ availHeight", status,
                    metric=tuple(size))
         )
     else:
@@ -4433,16 +5847,42 @@ def build_ray_rows(
         )
     )
 
-    # 8b. WebGL: рендерер называет драйвер платформы
+    # 8b. WebGL: рендерер называет драйвер платформы, ядра и ОЗУ — заявленный десктоп
     renderer = str((extended or {}).get("webgl_renderer") or "")
     platform = str(browser.get("platform") or "")
+    try:
+        hw_cores = int((extended or {}).get("hardware_concurrency") or 0) or None
+    except (TypeError, ValueError):
+        hw_cores = None
+    try:
+        hw_memory = float((extended or {}).get("device_memory_gb") or 0) or None
+    except (TypeError, ValueError):
+        hw_memory = None
+    profile_cores = int(ACTIVE_PROFILE.cores or 0) if ACTIVE_PROFILE is not None else 0
+    # Firefox не реализует navigator.deviceMemory: «не передано» — норма, не утечка.
     if measured:
+        fact_webgl = renderer[:48] + (f" · {platform}" if platform else "") if renderer else "не передан"
+        if extended:
+            fact_webgl += (
+                f" · ядер {hw_cores or '?'}, "
+                f"ОЗУ {f'{hw_memory:g} ГБ' if hw_memory else 'не передано'}"
+            )
+        else:
+            fact_webgl += " · ядра/ОЗУ не переданы"
+        expected_webgl = "рендерер соответствует заявленной ОС"
+        if profile_cores:
+            expected_webgl += f", ядер в профиле: {profile_cores}"
+        status_webgl = _severity_status(worst.get("webgl"), bool(extended))
+        core_mismatch = bool(hw_cores and profile_cores and hw_cores != profile_cores)
+        memory_odd = bool(hw_memory and hw_memory < 4)
+        if core_mismatch or memory_odd:
+            status_webgl = "alert" if status_webgl == "alert" else "warn"
         rows.append(
             RayRow(
                 "webgl", "WebGL",
-                (renderer[:48] + (f" · {platform}" if platform else "")) if renderer else "не передан",
-                "рендерер соответствует заявленной ОС",
-                _severity_status(worst.get("webgl"), bool(extended)),
+                fact_webgl,
+                expected_webgl,
+                status_webgl,
                 metric=renderer or None,
             )
         )
@@ -4464,6 +5904,46 @@ def build_ray_rows(
     else:
         rows.append(RayRow("fonts", "Fonts", "не измерено", "набор шрифтов = заявленная ОС"))
 
+    # 8d. Антифрод-проверки: automation (webdriver), Web Worker consistency, Native lies
+    if measured and extended:
+        rows.append(
+            RayRow(
+                "automation", "Автоматизация (webdriver)",
+                _verdict_title(verdicts, "automation") or "не проверено",
+                "webdriver=false, без следов Playwright/Marionette",
+                _severity_status(worst.get("automation"), True),
+            )
+        )
+        rows.append(
+            RayRow(
+                "worker", "Web Worker ↔ Window",
+                _verdict_title(verdicts, "worker") or "не проверено",
+                "UA, таймзона, язык и ядра в Worker = window",
+                _severity_status(worst.get("worker"), True),
+            )
+        )
+        rows.append(
+            RayRow(
+                "lies", "Нативность API / Lies",
+                _verdict_title(verdicts, "lies") or "не проверено",
+                "[native code], живые WebRTC и Beacon API",
+                _severity_status(worst.get("lies"), True),
+            )
+        )
+        af_score = (telemetry or {}).get("antifraud_score")
+        if isinstance(af_score, int):
+            af_status = "ok" if af_score >= 90 else ("warn" if af_score >= 70 else "alert")
+            rows.append(
+                RayRow(
+                    "antifraud_score", "Antifraud Trust Score",
+                    f"{af_score}/100%",
+                    "≥ 90% (без расхождений по всем слоям)",
+                    af_status,
+                    metric=af_score,
+                    fixable=False,
+                )
+            )
+
     # 9. Системный прокси — в контуре должен быть выключен
     proxy_on = _read_proxy_value("ProxyEnable") == 1
     rows.append(
@@ -4475,14 +5955,15 @@ def build_ray_rows(
         )
     )
 
-    # 10. Цепочка заголовков: утечка DNS/прокси видна по лишним маркерам
-    chain_title = _verdict_title(verdicts, "proxy_chain")
+    # 10. Цепочка заголовков: утечка DNS/прокси видна по лишним маркерам (server.py пишет check="proxy")
+    chain_title = _verdict_title(verdicts, "proxy") or _verdict_title(verdicts, "proxy_chain")
+    chain_sev = worst.get("proxy") or worst.get("proxy_chain")
     rows.append(
         RayRow(
             "chain", "Цепочка прокси/DNS",
             chain_title or ("не проверено" if measured else "не измерено"),
             "Cloudflare edge + туннель, без локальных маркеров",
-            _severity_status(worst.get("proxy_chain"), measured),
+            _severity_status(chain_sev, measured),
         )
     )
 
@@ -4529,87 +6010,156 @@ def build_ray_rows(
                    "резолвер выходного узла, провайдер не видит имён")
         )
 
-    # 12. Репутация выхода: WAF смотрит на флаги прокси/VPN/абуза, а не на тип ASN
+    # 11b. Утечки под нагрузкой (--leak-load): несколько навигаций, свежий DNS в конце
+    load = (telemetry or {}).get("leak_load") or {}
+    if load:
+        try:
+            asked = int(load.get("cycles_asked") or 0)
+            done = int(load.get("cycles_done") or 0)
+        except (TypeError, ValueError):
+            asked = done = 0
+        seen: list[str] = []
+        for ips in load.get("cycle_ips") or []:
+            for ip in ips or []:
+                if ip not in seen:
+                    seen.append(ip)
+        leaked = any(
+            is_routable(ip) and not same_exit_pool(ip, trace.ip) for ip in seen
+        ) or any(not is_routable(ip) for ip in seen)
+        late_dns = load.get("dns") or {}
+        late_ip = str(late_dns.get("resolver_ip") or "")
+        late_geo = str(late_dns.get("resolver_geo") or "")
+        late_country = str(late_dns.get("resolver_country") or "").upper()
+        exit_country = (trace.geo_country or str(geo.get("countryCode") or "")).upper()
+        anycast = "cloudflare" in late_geo.lower()
+        dns_bad = bool(
+            late_ip and late_country and exit_country
+            and late_country != exit_country and not anycast
+        )
+        fact_load = f"циклов {done}/{asked}"
+        fact_load += " · WebRTC: " + (", ".join(seen[:3]) if seen else "адресов нет")
+        if late_ip:
+            fact_load += f" · DNS {late_ip}" + (f" [{late_country}]" if late_country else "")
+        elif late_dns.get("error"):
+            fact_load += f" · DNS: {late_dns['error']}"
+        if done == 0:
+            load_status = "unknown"
+        elif leaked or dns_bad:
+            load_status = "warn"
+        else:
+            load_status = "ok"
+        rows.append(
+            RayRow(
+                "leak_load", "Утечки под нагрузкой", fact_load,
+                "после N перезагрузок ICE = IP выхода, DNS резолвит выход",
+                load_status,
+                fixable=False,
+            )
+        )
+
+    # 12. Репутация выхода + спам-базы (DNSBL / StopForumSpam / Shodan / Blackbox / ipapi.is / Scamalytics)
     rep = probes.get("reputation") or {}
-    rep_reference = "нет абуза, fraud < 21; хостинг и пометка VPN у выхода — норма"
+    rep_reference = "нет спам-баз/абуза, fraud < 21; для жёстких сайтов нужен residential/ISP"
     if rep.get("ip"):
         risk = rep.get("risk")
         flags = [str(flag).lower() for flag in (rep.get("flags") or [])]
         sources = [str(name) for name in (rep.get("sources") or []) if name]
+        spam_hits = list(rep.get("spam_hits") or [])
+        ip_type = str(rep.get("ip_type") or "")
         hosting = bool(rep.get("hosting")) or any("хостинг" in flag for flag in flags)
-        proxy_like = bool(rep.get("proxy")) or bool(rep.get("abuser")) or any(
-            marker in flag for flag in flags for marker in ("прокси", "vpn", "абуз")
+        proxy_like = bool(rep.get("proxy")) or bool(rep.get("abuser")) or bool(rep.get("tor")) or any(
+            marker in flag for flag in flags for marker in ("прокси", "vpn", "абуз", "tor")
         )
         fraud = rep.get("fraud")
         fraud_high = isinstance(fraud, int) and fraud >= REPUTATION_ALERT_SCORE
         fact_rep = str(rep.get("asn") or rep.get("isp") or "ASN не определён")
+        if ip_type and ip_type != "unknown":
+            fact_rep += f" [{ip_type}]"
         if rep.get("flags"):
             fact_rep += f" ({', '.join(rep['flags'])})"
+        if spam_hits:
+            fact_rep += f" · СПАМ: {', '.join(spam_hits[:3])}"
         if isinstance(risk, int):
             fact_rep += f", риск {risk}/100"
             if rep.get("clean") and sources:
-                fact_rep += f" по {len(sources)} источникам"
-        fact_rep += f" · источники: {', '.join(sources) or 'нет'}"
+                fact_rep += f" по {len(sources)} шлюзам"
+        fact_rep += f" · шлюзы ({len(sources)}): {', '.join(sources) or 'нет'}"
+        if rep.get("cached"):
+            age_h = int((rep.get("cache_age") or 0) // 3600)
+            fact_rep += f" · репутация из кэша, {age_h} ч назад" + (" (устарела)" if rep.get("stale") else "")
         if not isinstance(risk, int):
             status_rep = "unknown"
-        elif rep.get("abuser") or any("абуз" in flag for flag in flags) or fraud_high:
+        elif spam_hits or rep.get("tor") or rep.get("abuser") or any("абуз" in flag for flag in flags) or fraud_high:
             status_rep = "alert"
         elif risk >= REPUTATION_ALERT_RISK:
             status_rep = "alert"
         else:
-            # Хостинг и пометка «прокси/VPN» — правда про узел, а не про его
-            # поведение: коммерческий VPN-выход помечают так все базы сразу.
-            # Ошибкой держим только абуз, высокий fraud и риск уличённого
-            # адреса — иначе «Зеркало» красное на любом узле и меняет их впустую.
             status_rep = "info" if (hosting or proxy_like or risk) else "ok"
         rows.append(
             RayRow(
-                "reputation", "Репутация IP", fact_rep,
+                "reputation", "Репутация IP и спам-базы", fact_rep,
                 rep_reference,
                 status_rep,
                 metric={"ip": rep.get("ip"), "hosting": rep.get("hosting"),
                         "proxy": rep.get("proxy"), "fraud": rep.get("fraud"),
+                        "spam_hits": spam_hits, "ip_type": ip_type,
                         "risk": risk, "clean": rep.get("clean"),
                         "sources": sources},
             )
         )
+    elif rep.get("offline"):
+        rows.append(
+            RayRow("reputation", "Репутация IP и спам-базы",
+                   "офлайн-режим: в кэше .runtime/ нет репутации для этого выхода", rep_reference)
+        )
     elif measured:
         rows.append(
-            RayRow("reputation", "Репутация IP", "провайдеры репутации не ответили", rep_reference)
+            RayRow("reputation", "Репутация IP и спам-базы", "провайдеры репутации не ответили", rep_reference)
         )
     else:
         rows.append(
-            RayRow("reputation", "Репутация IP", "не измерено", rep_reference)
+            RayRow("reputation", "Репутация IP и спам-базы", "не измерено", rep_reference)
         )
 
-    # 13. Настоящий WAF-тест: cdn-cgi/trace отвечает 200 даже с «грязного» IP
+    # 13. Мульти-WAF матрица (Cloudflare, Akamai, CloudFront, Google)
     if waf:
         code = waf.get("status_code")
+        passed_w = waf.get("passed") or []
+        blocked_w = waf.get("blocked_by") or []
+        matrix_note = ""
+        if passed_w or blocked_w:
+            parts_w = []
+            if passed_w:
+                parts_w.append(f"прошёл: {', '.join(passed_w)}")
+            if blocked_w:
+                parts_w.append(f"блок: {', '.join(blocked_w)}")
+            matrix_note = " (" + "; ".join(parts_w) + ")"
         if waf.get("blocked"):
             rows.append(
                 RayRow(
-                    "waf", "WAF-проверка",
-                    f"HTTP {code}, запрос отклонён защитой",
-                    "защищённый сайт пускает",
+                    "waf", "WAF-матрица",
+                    f"HTTP {code}, отклонён защитой{matrix_note}",
+                    "Cloudflare / Akamai / CloudFront / Google пускают",
                     "alert", metric=("blocked", code),
                 )
             )
-        elif code:
+        elif code or passed_w:
             rows.append(
-                RayRow("waf", "WAF-проверка", f"HTTP {code}, прошёл", "защищённый сайт пускает",
-                       "ok", metric=("pass", code))
+                RayRow("waf", "WAF-матрица", f"HTTP {code or 200}, прошёл{matrix_note}",
+                       "Cloudflare / Akamai / CloudFront / Google пускают",
+                       "ok", metric=("pass", code or 200))
             )
         else:
             rows.append(
                 RayRow(
-                    "waf", "WAF-проверка",
+                    "waf", "WAF-матрица",
                     f"нет ответа: {waf.get('error') or 'таймаут'}",
-                    "защищённый сайт пускает",
+                    "защищённые сайты пускают",
                     "unknown", metric=("fail", 0),
                 )
             )
     else:
-        rows.append(RayRow("waf", "WAF-проверка", "не выполнялась", "защищённый сайт пускает"))
+        rows.append(RayRow("waf", "WAF-матрица", "не выполнялась", "защищённые сайты пускают"))
 
     # 14. TLS-отпечаток: две строки вместо одной путаницы.
     #     Браузерную снимает сам Camoufox (tls.peet.ws/api/all), httpx-подпись
@@ -4645,17 +6195,28 @@ def build_ray_rows(
             )
         )
 
-    # 15. TCP-стек выхода: из клиента не чинится, но WAF видит именно его
+    # 15. TCP-стек выхода (p0f): сверяем ОС сетевого стека узла с ОС браузера
     tcp = probes.get("peet") or {}
     if tcp.get("ttl") or tcp.get("p0f"):
-        fact_tcp = f"TTL {tcp.get('ttl')}, MSS {tcp.get('mss')}, окно {tcp.get('window')}"
-        if tcp.get("p0f"):
-            fact_tcp += f" · p0f {tcp['p0f']}"
+        p0f_str = str(tcp.get("p0f") or "")
+        ttl_val = tcp.get("ttl")
+        fact_tcp = f"TTL {ttl_val}, MSS {tcp.get('mss')}, окно {tcp.get('window')}"
+        if p0f_str:
+            fact_tcp += f" · p0f {p0f_str}"
+        browser_ua = str(browser.get("user_agent") or "").lower()
+        browser_is_win = "windows" in browser_ua or (ACTIVE_PROFILE is None or ACTIVE_PROFILE.os_platform == "windows")
+        tcp_is_linux = "linux" in p0f_str.lower() or (isinstance(ttl_val, int) and 40 <= ttl_val <= 64)
+        if browser_is_win and tcp_is_linux:
+            tcp_status = "warn"
+            tcp_expected = "TCP-стек узла Linux (TTL≈64), а браузер Windows (TTL≈128) — для жёстких сайтов нужен residential/Windows прокси"
+        else:
+            tcp_status = "info"
+            tcp_expected = "стек выходного узла — меняется только сменой узла"
         rows.append(
             RayRow(
-                "tcp", "TCP-стек выхода", fact_tcp,
-                "стек выходного узла — меняется только сменой узла",
-                "info", metric=tcp.get("p0f") or tcp.get("ttl"), fixable=False,
+                "tcp", "TCP-стек выхода (p0f)", fact_tcp,
+                tcp_expected,
+                tcp_status, metric=p0f_str or ttl_val, fixable=False,
             )
         )
     return rows
@@ -4791,6 +6352,10 @@ class MirrorState:
             browser_peet=browser_peet,
             failure=self.failure,
             exit_ip=self.trace.ip,
+            country_code=self.trace.geo_country or self.trace.country,
+            latitude=self.trace.latitude,
+            longitude=self.trace.longitude,
+            load_cycles=int(getattr(self.args, "leak_load", 0) or 0),
         )
         if browser_peet:
             self.probe_data["peet_browser"] = browser_peet
@@ -4895,7 +6460,17 @@ class MirrorState:
         )
         print_geo_services(self.args.port)
         if not launch_browser(
-            target, self.args.port, self.timezone(), self.locale(), False, self.block_webrtc
+            target,
+            self.args.port,
+            self.timezone(),
+            self.locale(),
+            False,
+            self.block_webrtc,
+            exit_ip=self.trace.ip,
+            country_code=self.trace.geo_country or self.trace.country,
+            latitude=self.trace.latitude,
+            longitude=self.trace.longitude,
+            cookies_path=getattr(self.args, "cookies", None),
         ):
             console.print("[yellow]Camoufox не открылся — смотри строку ошибки выше[/yellow]")
 
@@ -5254,7 +6829,7 @@ def pick_node(nodes: list[Node], requested: int | None) -> Node:
 NODES_CACHE = RUNTIME_DIR / "nodes.json"
 #: Версия схемы кэша узлов: поднимать при смене правил оценки, иначе старые записи
 #: неделю выглядят свежими и подставляют прежние поля под новые колонки.
-NODES_CACHE_SCHEMA = 4
+NODES_CACHE_SCHEMA = 5
 #: Полчаса: заспамленный выход меняется быстрее, чем за шесть часов, и старый
 #: замер успевает подставить «чисто» узлу, который уже в чёрных списках.
 NODES_CACHE_TTL = 30 * 60.0
@@ -5272,8 +6847,10 @@ class NodeScore:
     ip: str = ""
     country: str = ""
     asn: str = ""
+    ip_type: str = ""
     hosting: bool = False
     proxy: bool = False
+    spam_hits: list[str] = field(default_factory=list)
     fraud: int | None = None
     #: Итоговый риск репутации 0..100 (сумма вкладов признаков, fraud с весом).
     #: ``None`` — источники молчали, и «чисто» тогда не ставится.
@@ -5372,7 +6949,9 @@ def save_nodes_cache(scores: list[NodeScore]) -> None:
                "nodes": [vars(score) for score in scores]}
     try:
         NODES_CACHE.parent.mkdir(parents=True, exist_ok=True)
-        NODES_CACHE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = NODES_CACHE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, NODES_CACHE)
     except OSError:
         pass
 
@@ -5464,8 +7043,10 @@ def _score_one(job: tuple[int, Node, Path, int, bool]) -> NodeScore:
             if len(retry.get("sources") or []) > len(rep.get("sources") or []):
                 rep = retry
         score.asn = str(rep.get("asn") or rep.get("isp") or "")
+        score.ip_type = str(rep.get("ip_type") or "")
         score.hosting = bool(rep.get("hosting"))
         score.proxy = bool(rep.get("proxy"))
+        score.spam_hits = list(rep.get("spam_hits") or [])
         if isinstance(rep.get("fraud"), int):
             score.fraud = rep["fraud"]
         if isinstance(rep.get("risk"), int):
@@ -5615,10 +7196,14 @@ def render_scores(
             table.add_row(*(row + ["-"] if quality else row), mark)
             continue
         flags = []
+        if score.spam_hits:
+            flags.append(f"[red]СПАМ({len(score.spam_hits)})[/red]")
         if score.hosting:
             flags.append("хостинг")
         if score.proxy:
             flags.append("прокси")
+        elif score.ip_type in ("residential", "mobile", "isp/residential") and not score.hosting:
+            flags.append(f"[green]{score.ip_type}[/green]")
         cells = [
             str(score.index), score.remark,
             f"{score.ip or '?'}\n{score.asn[:38] or '?'}",
@@ -5768,25 +7353,32 @@ def pick_scored(
 MODES: dict[str, dict[str, Any]] = {
     "mirror": {
         "title": "Зеркало",
-        "about": "замкнутый тест и таблица «что видел стенд / эталон» + автопочинка [F]",
+        "about": "замкнутый тест + Antifraud Trust Score (Worker, Lies, DNSBL, WAF, p0f) + починка [F]",
         "flags": {"no_stand": False, "system_proxy": False, "browser": False},
     },
     "browser": {
-        "title": "Стерильный браузер",
-        "about": "чистый узел, Camoufox 1920x1080, сразу pixelscan.net — работать",
+        "title": "Стерильный браузер [Geo-Resident]",
+        "about": "максимум мимикрии под местного жителя (Geo-Persona, C++ WebRTC-спуф, Sticky GPU, LAN-блок)",
+        "flags": {"no_stand": True, "system_proxy": False, "browser": True},
+    },
+    "isolated": {
+        "title": "Изолированный браузер [Isolated Sandbox]",
+        "about": "Geo-Resident + Kill-Switch, LAN Anti-Scan, Win32 Job Object и ephemeral-затирание (--paranoid)",
         "flags": {"no_stand": True, "system_proxy": False, "browser": True},
     },
     "system": {
         "title": "Системный VPN",
-        "about": "весь Windows через Xray; настройки прокси вернутся при выходе",
+        "about": "весь Windows через Xray (VLESS/Trojan/VMess/SS/SOCKS5/HTTP); прокси вернётся при выходе",
         "flags": {"no_stand": True, "system_proxy": True, "browser": False},
     },
 }
 
 def resolve_mode(args: argparse.Namespace) -> str:
-    """--mode задаёт сценарий; флаги --system-proxy/--browser включают свой же."""
+    """--mode задаёт сценарий; флаги --system-proxy/--browser/--isolated/--ephemeral/--paranoid включают свой же."""
     if args.mode:
         return args.mode
+    if getattr(args, "isolated", False) or getattr(args, "ephemeral", False) or getattr(args, "paranoid", False):
+        return "isolated"
     if args.system_proxy:
         return "system"
     if args.browser:
@@ -5932,10 +7524,21 @@ def apply_language(args: argparse.Namespace) -> str:
 
 def choose_mode(args: argparse.Namespace) -> str:
     """Меню сценариев; в --auto и неинтерактивном запуске не спрашиваем."""
-    if args.mode or args.system_proxy or args.browser or args.no_stand or args.auto:
+    if (
+        args.mode
+        or args.system_proxy
+        or args.browser
+        or args.no_stand
+        or args.auto
+        or getattr(args, "isolated", False)
+        or getattr(args, "ephemeral", False)
+        or getattr(args, "paranoid", False)
+    ):
         return resolve_mode(args)
     if not sys.stdin.isatty():
         return resolve_mode(args)
+    from mirrorwaf.bootstrap import ensure_components_interactive
+
     names = list(MODES)
     while True:
         table = Table(title="сценарий работы", show_header=True, header_style="bold")
@@ -5946,12 +7549,16 @@ def choose_mode(args: argparse.Namespace) -> str:
             table.add_row(str(index), MODES[name]["title"], MODES[name]["about"])
         table.add_row(
             str(len(names) + 1),
-            "hwid — HWID устройства",
-            "какой идентификатор уходит в подписку; взять его из Happ или прописать наш в Happ, "
-            "чтобы клиенты занимали один слот",
+            "components — компоненты",
+            "статус и докачка Xray/Camoufox в 1 клик",
         )
         table.add_row(
             str(len(names) + 2),
+            "hwid — HWID для VPN-подписки",
+            "идентификатор X-HWID, который уходит в VLESS-подписку / Happ",
+        )
+        table.add_row(
+            str(len(names) + 3),
             "lang — язык интерфейса",
             "English / Русский; выбор сохраняется в .runtime/state.json",
         )
@@ -5963,34 +7570,92 @@ def choose_mode(args: argparse.Namespace) -> str:
         if answer.strip().isdigit() and 1 <= int(answer) <= len(names):
             return names[int(answer) - 1]
         if answer.strip() == str(len(names) + 1):
-            hwid_menu()
+            ensure_components_interactive(
+                console,
+                ROOT,
+                ensure_xray_fn=lambda: ensure_xray(args.xray),
+                force_show=True,
+            )
             continue
         if answer.strip() == str(len(names) + 2):
+            hwid_menu()
+            continue
+        if answer.strip() == str(len(names) + 3):
             lang_menu()
             continue
-        console.print(f"[yellow]введи число от 1 до {len(names) + 2}[/yellow]")
+        console.print(f"[yellow]введи число от 1 до {len(names) + 3}[/yellow]")
+
+
+def _mask_subscription(raw: str) -> str:
+    """Маска ссылки: схема, домен и порт; UUID, путь и токен подписки вырезаны."""
+    parts = urllib.parse.urlsplit(raw)
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    if parts.scheme and host:
+        return f"{parts.scheme}://***@{host}" if parts.username else f"{parts.scheme}://{host}/…"
+    return raw[:12] + "…"
+
+
+def _subscription_storage_allowed() -> bool:
+    """Полную ссылку храним только по явному согласию: env или store_subscription в state."""
+    if os.getenv("MIRRORWAF_STORE_SUBSCRIPTION") == "1":
+        return True
+    return bool(load_state().get("store_subscription"))
+
+
+def scrub_stored_link() -> None:
+    """Убирает из state.json полную ссылку, оставленную прошлыми версиями."""
+    if _subscription_storage_allowed():
+        return
+    state = load_state()
+    last = state.get("last_link")
+    if not isinstance(last, dict) or last.get("redacted") or not last.get("value"):
+        return
+    state["last_link"] = {
+        "value": _mask_subscription(str(last["value"])),
+        "redacted": True,
+        "at": last.get("at") or datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    save_state(state)
+    console.print("[dim]из state.json убрана полная ссылка подписки: осталась маска[/dim]")
 
 
 def remember_link(raw: str) -> None:
+    """Запоминает ссылку для повтора; по умолчанию — только маску без UUID и токена."""
     state = load_state()
-    state["last_link"] = {
-        "value": raw,
-        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-    }
+    if _subscription_storage_allowed():
+        state["last_link"] = {
+            "value": raw,
+            "redacted": False,
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+    else:
+        state["last_link"] = {
+            "value": _mask_subscription(raw),
+            "redacted": True,
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        console.print(
+            "[dim]полная ссылка не сохраняется: в state.json осталась маска без UUID/токена. "
+            "Повтор без вставки — MIRRORWAF_STORE_SUBSCRIPTION=1[/dim]"
+        )
     save_state(state)
 
 
 def ask_link(args: argparse.Namespace) -> str:
     """Ссылка из аргумента, из Enter (последняя) или вставленная вручную."""
     if args.link:
-        remember_link(args.link)
         return args.link
     last = load_state().get("last_link")
     last_value = last.get("value") if isinstance(last, dict) else None
-    if isinstance(last_value, str) and last_value:
+    if isinstance(last_value, str) and last_value and not last.get("redacted"):
         parts = urllib.parse.urlsplit(last_value)
         label = f"{parts.scheme}://{(parts.hostname or '')[:40]}" if parts.scheme else last_value[:44]
-        console.print(f"[dim]последняя ссылка: {label} (сохранена {last.get('at', '?')})[/dim]")
+        console.print(
+            f"[yellow]последняя ссылка хранится открытым текстом:[/yellow] {label} "
+            f"(сохранена {last.get('at', '?')})"
+        )
         try:
             answer = Prompt.ask("Ссылка [dim](Enter — взять последнюю)[/dim]", default="")
         except EOFError:
@@ -5998,31 +7663,39 @@ def ask_link(args: argparse.Namespace) -> str:
         if not answer.strip():
             console.print("[dim]беру последнюю сохранённую ссылку[/dim]")
             return last_value
-        remember_link(answer.strip())
         return answer.strip()
+    if isinstance(last_value, str) and last_value:
+        console.print(
+            f"[dim]последняя ссылка скрыта ({last_value}, {last.get('at', '?')}) — "
+            "UUID и токен в state.json не пишутся, вставь ссылку заново[/dim]"
+        )
     try:
-        answer = Prompt.ask("Вставь ссылку (vless://, https://..., v2raytun://crypt/...)")
+        answer = Prompt.ask("Вставь ссылку (vless/trojan/vmess/ss/socks5/http-прокси, https:// подписка, v2raytun://crypt/...)")
     except EOFError:
         console.print(
             "[red]ссылки нет, а консоль не интерактивна.[/red] "
             "Передай её аргументом: orchestrator.py --link <ссылка>"
         )
         return ""
-    remember_link(answer.strip())
     return answer.strip()
 
 
 def run(args: argparse.Namespace) -> int:
+    set_offline(bool(getattr(args, "offline", False)))
     if getattr(args, "header", True):
         render_header()
+    if is_offline():
+        console.print(f"[yellow]{OFFLINE_MARK}[/yellow] — данные проб только из кэша .runtime/")
     if not load_state().get("hwid") and happ_dir():
         console.print(
             "[dim]Happ стоит на этой машине: HWID можно взять из него или прописать наш "
-            f"в Happ — пункт {len(MODES) + 1} меню[/dim]"
+            f"в Happ — пункт {len(MODES) + 2} меню[/dim]"
         )
 
     ensure_runtime()
     repair_state()
+
+    from mirrorwaf.bootstrap import ensure_components_interactive
 
     if args.stop:
         reaped = reap_registered_processes()
@@ -6034,12 +7707,20 @@ def run(args: argparse.Namespace) -> int:
         self_fix().report()
         return 0
 
+    if sys.stdin.isatty() and not args.auto and not is_offline():
+        ensure_components_interactive(
+            console,
+            ROOT,
+            ensure_xray_fn=lambda: ensure_xray(args.xray),
+            force_show=False,
+        )
+
     if not acquire_instance_lock((getattr(args, "profile", None) or "").strip()):
         console.print(
             "[bold red]уже работает другой MirrorWAF[/bold red] — закрой его окно. "
             "Блокировка снимается сама, когда тот процесс завершится"
         )
-        return 4
+        return EXIT_ALREADY_RUNNING
     atexit.register(release_instance_lock)
 
     reaped = reap_registered_processes()
@@ -6055,7 +7736,7 @@ def run(args: argparse.Namespace) -> int:
     except RuntimeError as exc:
         console.print(f"[bold red]{exc}[/bold red]")
         self_fix().report()
-        return 4
+        return EXIT_ALREADY_RUNNING
 
     recover_stale_proxy(args.port)
 
@@ -6076,9 +7757,12 @@ def run(args: argparse.Namespace) -> int:
     raw = ask_link(args)
     if not raw:
         self_fix().report()
-        return 2
+        return EXIT_USAGE
     nodes = resolve_link(raw)
+    remember_link(raw)
     console.print(f"[green]получено узлов: {len(nodes)}[/green]")
+    if getattr(args, "dry_run", False):
+        return dry_run_plan(args, nodes, mode)
 
     def stand_alive() -> bool:
         """Реальная проверка: узел вообще отвечает и пропускает трафик."""
@@ -6136,7 +7820,8 @@ def run(args: argparse.Namespace) -> int:
         else:
             disable_system_proxy()
 
-        start_xray(xray_exe, node, args.port, http_port)
+        block_lan = mode in ("browser", "isolated")
+        start_xray(xray_exe, node, args.port, http_port, block_lan=block_lan)
         if not args.keep:
             atexit.register(lambda: stop_background_xray(args.port))
 
@@ -6154,7 +7839,7 @@ def run(args: argparse.Namespace) -> int:
                     f"{node.remark} отдал HTTP {trace.http_status}; пробую {spare.remark}",
                 )
                 try:
-                    start_xray(xray_exe, spare, args.port, http_port)
+                    start_xray(xray_exe, spare, args.port, http_port, block_lan=block_lan)
                 except Exception:
                     continue
                 candidate = cloudflare_trace(args.port)
@@ -6166,7 +7851,7 @@ def run(args: argparse.Namespace) -> int:
         if trace.blocked:
             console.print("[bold red]узел заблокирован — выбери другой[/bold red]")
             self_fix().report()
-            return 2
+            return EXIT_USAGE
 
         stand_url = None
         if not args.no_stand:
@@ -6202,6 +7887,7 @@ def run(args: argparse.Namespace) -> int:
                 limit=12,
             )
 
+        report: dict[str, Any] | None = None
         if mode == "mirror":
             if stand_url:
                 state = MirrorState(
@@ -6219,22 +7905,48 @@ def run(args: argparse.Namespace) -> int:
                 with console.status("замкнутый прогон: headless-браузер через VPN-петлю..."):
                     state.gather()
                     data = state.probe()
-                mirror_session(state, build_ray_rows(state.trace, data, state.probe_data),
-                               measured=data is not None)
+                ray_rows = build_ray_rows(state.trace, data, state.probe_data)
+                report = build_report(
+                    mode=mode,
+                    node=node,
+                    trace=state.trace,
+                    stand_url=stand_url,
+                    rows=ray_rows,
+                    probe_data=state.probe_data,
+                    measured=data is not None,
+                )
+                mirror_session(state, ray_rows, measured=data is not None)
             else:
                 console.print(
                     "[yellow]«Зеркало» без внешнего адреса стенда: рентген не собрать, "
                     "проверь tunnel в server.py[/yellow]"
                 )
-        elif mode == "browser":
+        elif mode in ("browser", "isolated"):
+            want_isolated = mode == "isolated" or bool(getattr(args, "isolated", False)) or bool(getattr(args, "ephemeral", False)) or bool(getattr(args, "paranoid", False))
+            want_ephemeral = mode == "isolated" or bool(getattr(args, "ephemeral", False))
             launch_browser(
                 args.url or CLEAN_BROWSER_URL,
                 args.port,
                 trace.timezone or "UTC",
                 reference_language(trace),
                 headless=args.browser_headless,
+                block_webrtc=bool(getattr(args, "paranoid", False) or (ACTIVE_PROFILE and ACTIVE_PROFILE.webrtc == "block")),
+                isolated=want_isolated,
+                ephemeral=want_ephemeral,
+                paranoid=bool(getattr(args, "paranoid", False)),
+                exit_ip=trace.ip or "",
+                country_code=trace.geo_country or trace.country or "",
+                latitude=trace.latitude,
+                longitude=trace.longitude,
+                cookies_path=getattr(args, "cookies", None),
             )
 
+        if report is None:
+            report = build_report(mode=mode, node=node, trace=trace, stand_url=stand_url)
+        export_report(args, report)
+        if getattr(args, "copy", False):
+            copy_text_or_warn(report_table_text(report), "таблица отчёта")
+        record_history(report)
         self_fix().report()
         if not args.no_wait:
             try:
@@ -6258,8 +7970,15 @@ def build_parser() -> argparse.ArgumentParser:
         description="MirrorWAF: подписка -> Xray -> проверка Cloudflare -> один из трёх сценариев "
                     "(замкнутый тест «Зеркало», стерильный Camoufox, системный VPN)",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        epilog=SHELL_HELP + EXIT_CODES_HELP,
     )
     parser.add_argument("--link", help="vless://, https:// подписка, v2raytun://crypt/ или happ://crypt3/")
+    parser.add_argument(
+        "--subs-file",
+        metavar="ФАЙЛ",
+        help="файл со ссылками подписки (по одной в строке, # — комментарий): "
+        "прогнать по очереди без меню",
+    )
     parser.add_argument(
         "--mode",
         choices=list(MODES),
@@ -6305,13 +8024,714 @@ def build_parser() -> argparse.ArgumentParser:
                         help=f"защищённая страница для проверки WAF (по умолчанию {PROTECTED_PROBE_URL})")
     parser.add_argument("--deep", action="store_true",
                         help="снять JA4 самого Camoufox (вторая вкладка tls.peet.ws) — медленнее на пару секунд")
+    parser.add_argument("--leak-load", type=int, default=0, metavar="N",
+                        help="проверка утечек под нагрузкой: N (3–5) перезагрузок стенда с повторным "
+                             "сбором ICE и одним свежим замером DNS в конце")
     parser.add_argument("--thorough", action="store_true",
                         help="тщательная оценка узлов: без кэша, пробы с повторами, "
                              "замер потерь, джиттера и скорости (дольше в разы)")
     parser.add_argument("--score", action="store_true",
                         help="оценить узлы подписки параллельно и взять наименее рискованный (кэш .runtime/nodes.json)")
+    parser.add_argument("--isolated", action="store_true",
+                        help="усиленный изолированный браузер (Geo-Resident + SOCKS5 Kill-Switch, LAN Anti-Scan, Win32 Job Object)")
+    parser.add_argument("--ephemeral", action="store_true",
+                        help="одноразовый изолированный браузер с крипто-затиранием БД при закрытии окна")
+    parser.add_argument("--paranoid", action="store_true",
+                        help="параноидальный режим приватности (полностью вырезает WebRTC, sendBeacon, gamepad, geo)")
+    parser.add_argument("--cookies", metavar="FILE",
+                        help="импортировать cookies (JSON или Netscape cookies.txt) в сессию браузера")
+    parser.add_argument("--config", metavar="ФАЙЛ",
+                        help="JSON/TOML-файл со значениями по умолчанию для флагов")
+    parser.add_argument("--scenario", metavar="ИМЯ",
+                        help="имя сценария из секции profiles конфига --config")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="показать узлы и план запуска без Xray, стенда и прокси")
+    parser.add_argument("--export-json", metavar="ФАЙЛ",
+                        help="сохранить отчёт прогона в JSON")
+    parser.add_argument("--export-html", metavar="ФАЙЛ",
+                        help="сохранить отчёт прогона в автономную HTML-страницу для телефона")
+    parser.add_argument("--history", nargs="?", const=20, type=int, default=None, metavar="N",
+                        help="показать последние N прогонов из .runtime/history.jsonl (по умолчанию 20)")
+    parser.add_argument("--doctor", action="store_true",
+                        help="самодиагностика: Xray, Camoufox, ключи, порт стенда, права на запись")
+    parser.add_argument("--json", action="store_true",
+                        help="вместе с --doctor: вывести результат одним JSON-объектом (для CI и скриптов)")
+    parser.add_argument("--copy", action="store_true",
+                        help="скопировать таблицу отчёта (или --history) в буфер обмена")
+    parser.add_argument("--offline", action="store_true",
+                        help="без сети: только кэш репутации и геоданных из .runtime/ (устаревшее помечается)")
+    from mirrorwaf import __version__
+    parser.add_argument("--version", action="version", version=f"MirrorWAF {__version__}")
     parser.set_defaults()
     return parser
+
+
+def load_config_file(path: str | Path) -> dict[str, Any]:
+    """Читает JSON или TOML-конфиг и оставляет только известные флаги парсера."""
+    p = Path(path)
+    if not p.is_file():
+        raise RuntimeError(f"конфиг не найден: {path}")
+    raw = p.read_text(encoding="utf-8")
+    if p.suffix.lower() == ".toml":
+        import tomllib
+
+        data = tomllib.loads(raw)
+    else:
+        data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise RuntimeError("конфиг должен быть объектом: имя флага -> значение")
+    known = {a.dest for a in build_parser()._actions}
+    profiles = data.get("profiles")
+    if profiles is not None:
+        if not isinstance(profiles, dict):
+            raise RuntimeError("profiles должен быть объектом: имя сценария -> параметры")
+        for name, profile in profiles.items():
+            if not isinstance(profile, dict):
+                raise RuntimeError(f"профиль {name!r} должен быть объектом: имя флага -> значение")
+            bad = sorted(set(profile) - known)
+            if bad:
+                raise RuntimeError(f"неизвестные параметры профиля {name!r}: " + ", ".join(bad))
+    unknown = sorted(set(data) - known - {"profiles"})
+    if unknown:
+        raise RuntimeError("неизвестные параметры конфига: " + ", ".join(unknown))
+    return data
+
+
+def resolve_scenario_config(path: str | Path, scenario: str | None = None) -> dict[str, Any]:
+    """Параметры по умолчанию из конфига; выбранный профиль перекрывает базовый слой."""
+    data = load_config_file(path)
+    profiles = data.pop("profiles", None) or {}
+    if scenario:
+        if scenario not in profiles:
+            names = ", ".join(sorted(profiles)) or "не заданы"
+            raise RuntimeError(f"профиль не найден: {scenario} (в конфиге: {names})")
+        data.update(profiles[scenario])
+    data.pop("config", None)
+    return data
+
+
+def apply_config(args: argparse.Namespace, path: str | Path, scenario: str | None = None) -> argparse.Namespace:
+    for key, value in resolve_scenario_config(path, scenario).items():
+        if key in {"config", "scenario"}:
+            continue
+        setattr(args, key, value)
+    return args
+
+
+# --------------------------------------------------------------------------
+# отчёт, история проверок и сухой прогон
+# --------------------------------------------------------------------------
+REPORT_SCHEMA = "mirrorwaf.report.v1"
+REPORT_STATUS_NAMES = {"ok": "норма", "warn": "внимание", "alert": "критично", "unknown": "нет данных"}
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    return str(value)
+
+
+def build_report(
+    *,
+    mode: str,
+    node: Node,
+    trace: Trace,
+    stand_url: str | None = None,
+    rows: list[RayRow] | None = None,
+    probe_data: dict[str, Any] | None = None,
+    measured: bool = False,
+) -> dict[str, Any]:
+    """Один снимок прогона для экспорта JSON/HTML и записи в историю."""
+    safe_rows = []
+    for row in rows or []:
+        safe_rows.append(
+            {
+                "key": row.key,
+                "name": row.name,
+                "scope": row.scope,
+                "fact": row.fact,
+                "expected": row.expected,
+                "status": row.status,
+                "fixable": row.fixable,
+                "metric": _json_safe(row.metric),
+            }
+        )
+    summary = {"ok": 0, "warn": 0, "alert": 0, "unknown": 0}
+    for item in safe_rows:
+        summary[item["status"]] = summary.get(item["status"], 0) + 1
+    return {
+        "schema": REPORT_SCHEMA,
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "mode": mode,
+        "measured": measured,
+        "node": {
+            "remark": node.remark,
+            "address": node.address,
+            "port": node.port,
+            "protocol": node.protocol,
+        },
+        "stand_url": stand_url or "",
+        "trace": _json_safe(asdict(trace)),
+        "summary": summary,
+        "rows": safe_rows,
+        "probes": _json_safe(probe_data or {}),
+    }
+
+
+def save_report_json(path: str | Path, report: dict[str, Any]) -> Path:
+    target = Path(path).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    return target
+
+
+def report_html(report: dict[str, Any]) -> str:
+    """Автономная страница для телефона: без внешних шрифтов и скриптов."""
+    esc = html.escape
+    node = report.get("node") or {}
+    trace = report.get("trace") or {}
+    summary = report.get("summary") or {}
+    colors = {"ok": "#1f7a4d", "warn": "#a15c00", "alert": "#b3261e", "unknown": "#5f6368"}
+    rows_html = []
+    for row in report.get("rows") or []:
+        status = str(row.get("status") or "unknown")
+        color = colors.get(status, colors["unknown"])
+        rows_html.append(
+            "<tr>"
+            f"<td><span class=\"badge\" style=\"background:{color}\">{esc(REPORT_STATUS_NAMES.get(status, status))}</span>"
+            f"<div class=\"name\">{esc(str(row.get('name') or ''))}</div></td>"
+            f"<td>{esc(str(row.get('fact') or ''))}</td>"
+            f"<td>{esc(str(row.get('expected') or ''))}</td>"
+            "</tr>"
+        )
+    if not rows_html:
+        rows_html.append("<tr><td colspan=\"3\">Замеров браузера нет — только сетевые пробы.</td></tr>")
+    verdicts_html = []
+    for item in trace.get("verdicts") or []:
+        if isinstance(item, (list, tuple)) and len(item) >= 3:
+            level, name, message = item[0], item[1], item[2]
+        else:
+            level, name, message = "unknown", "", str(item)
+        color = colors.get(str(level), colors["unknown"])
+        verdicts_html.append(
+            f"<li><span class=\"badge\" style=\"background:{color}\">{esc(str(level))}</span> "
+            f"<b>{esc(str(name))}</b> {esc(str(message))}</li>"
+        )
+    country = trace.get("geo_country") or trace.get("country") or ""
+    title = f"MirrorWAF — {report.get('mode') or 'прогон'}"
+    body_rows = "\n".join(rows_html)
+    body_verdicts = "\n".join(verdicts_html) or "<li>вердиктов нет</li>"
+    return f"""<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(title)}</title>
+<style>
+body{{font-family:-apple-system,Segoe UI,Roboto,sans-serif;margin:0;padding:16px;background:#f6f7f9;color:#1b1f24;line-height:1.4}}
+h1{{font-size:1.25rem;margin:0 0 8px}} h2{{font-size:1.05rem;margin:20px 0 8px}}
+.card{{background:#fff;border-radius:12px;padding:12px;margin:0 0 12px;box-shadow:0 1px 2px rgba(0,0,0,.08)}}
+.kv{{display:grid;grid-template-columns:max-content 1fr;gap:4px 12px;font-size:.95rem}}
+.kv dt{{color:#5f6368}} .kv dd{{margin:0;word-break:break-word}}
+table{{width:100%;border-collapse:collapse;font-size:.9rem}}
+th,td{{text-align:left;vertical-align:top;padding:6px 4px;border-bottom:1px solid #e5e7eb}}
+.badge{{display:inline-block;color:#fff;border-radius:6px;padding:1px 6px;font-size:.78rem;margin-bottom:2px}}
+.name{{font-weight:600}} ul{{padding-left:18px;margin:0}} li{{margin-bottom:4px}}
+.cards{{display:flex;flex-wrap:wrap;gap:8px}} .chip{{background:#fff;border-radius:10px;padding:8px 12px;font-size:.9rem}}
+</style>
+</head>
+<body>
+<h1>{esc(title)}</h1>
+<p style="color:#5f6368;font-size:.85rem">Сформировано {esc(str(report.get('generated_at') or ''))}</p>
+<div class="cards">
+<div class="chip">норма: <b>{int(summary.get('ok', 0))}</b></div>
+<div class="chip">внимание: <b>{int(summary.get('warn', 0))}</b></div>
+<div class="chip">критично: <b>{int(summary.get('alert', 0))}</b></div>
+</div>
+<h2>Выход</h2>
+<div class="card"><dl class="kv">
+<dt>Узел</dt><dd>{esc(str(node.get('remark') or ''))} ({esc(str(node.get('protocol') or ''))})</dd>
+<dt>IP</dt><dd>{esc(str(trace.get('ip') or '?'))}</dd>
+<dt>Страна</dt><dd>{esc(str(country or '?'))}</dd>
+<dt>Город</dt><dd>{esc(str(trace.get('city') or '?'))}</dd>
+<dt>Часовой пояс</dt><dd>{esc(str(trace.get('timezone') or '?'))}</dd>
+<dt>Cloudflare</dt><dd>{esc(str(trace.get('colo') or '?'))}, TLS {esc(str(trace.get('tls') or '?'))}</dd>
+<dt>Стенд</dt><dd>{esc(str(report.get('stand_url') or 'не поднят'))}</dd>
+</dl></div>
+<h2>Вердикты</h2>
+<div class="card"><ul>{body_verdicts}</ul></div>
+<h2>Рентген</h2>
+<div class="card"><table>
+<thead><tr><th>Проверка</th><th>Факт</th><th>Ожидалось</th></tr></thead>
+<tbody>
+{body_rows}
+</tbody></table></div>
+</body>
+</html>
+"""
+
+
+def save_report_html(path: str | Path, report: dict[str, Any]) -> Path:
+    target = Path(path).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(report_html(report), encoding="utf-8")
+    return target
+
+
+def export_report(
+    args: argparse.Namespace,
+    report: dict[str, Any],
+    *,
+    json_path: str | None = None,
+    html_path: str | None = None,
+) -> list[Path]:
+    """Пишет отчёт в файлы из --export-json/--export-html и сообщает пути."""
+    written: list[Path] = []
+    json_target = json_path or getattr(args, "export_json", None)
+    html_target = html_path or getattr(args, "export_html", None)
+    try:
+        if json_target:
+            written.append(save_report_json(json_target, report))
+        if html_target:
+            written.append(save_report_html(html_target, report))
+    except OSError as exc:
+        console.print(f"[red]отчёт не сохранён: {exc}[/red]")
+        return written
+    for path in written:
+        console.print(f"[green]отчёт сохранён:[/green] {path}")
+    return written
+
+
+def _tsv_cell(value: Any) -> str:
+    return " ".join(str(value or "").split())
+
+
+def report_table_text(report: dict[str, Any]) -> str:
+    """Отчёт таблицей в тексте: колонки через табуляцию — вставить в чат или таблицу."""
+    node = report.get("node") or {}
+    trace = report.get("trace") or {}
+    summary = report.get("summary") or {}
+    lines = [translate_text(
+        f"MirrorWAF · {report.get('mode') or '?'} · узел {_tsv_cell(node.get('remark')) or '?'}"
+    )]
+    exit_ip = trace.get("ip")
+    if exit_ip:
+        where = trace.get("geo_country") or trace.get("country") or ""
+        colo = trace.get("colo")
+        tail = ", ".join(str(part) for part in (where, colo) if part)
+        lines.append(translate_text(
+            f"выход: {exit_ip}" + (f" ({tail})" if tail else "")
+        ))
+    lines.append(translate_text("статус\tпроверка\tфакт\tожидание"))
+    for row in report.get("rows") or []:
+        status = str(row.get("status") or "unknown")
+        lines.append(
+            "\t".join(
+                (
+                    translate_text(REPORT_STATUS_NAMES.get(status, status)),
+                    translate_text(_tsv_cell(row.get("name"))),
+                    translate_text(_tsv_cell(row.get("fact"))),
+                    translate_text(_tsv_cell(row.get("expected"))),
+                )
+            )
+        )
+    verdicts = trace.get("verdicts") or []
+    if verdicts:
+        lines.append(translate_text("вердикты:"))
+        for item in verdicts:
+            if isinstance(item, (list, tuple)) and len(item) >= 3:
+                level, name, message = item[0], item[1], item[2]
+            else:
+                level, name, message = "info", "", str(item)
+            prefix = f"[{str(level).upper()}]"
+            message = translate_text(str(message))
+            lines.append(f"{prefix} {name}: {message}" if name else f"{prefix} {message}")
+    lines.append(translate_text(
+        f"сводка: норма {summary.get('ok', 0)} · внимание {summary.get('warn', 0)} · "
+        f"критично {summary.get('alert', 0)} · нет данных {summary.get('unknown', 0)}"
+    ))
+    return "\n".join(lines) + "\n"
+
+
+def _clipboard_command() -> list[str] | None:
+    """Внешняя утилита буфера обмена там, где она есть (macOS, Linux)."""
+    if sys.platform == "darwin":
+        return ["pbcopy"]
+    if os.name == "nt":
+        return None  # на Windows сначала пробуем tkinter: он кладёт текст в Unicode
+    for tool, extra in (("wl-copy", []), ("xclip", ["-selection", "clipboard"]),
+                        ("xsel", ["--clipboard", "--input"])):
+        if shutil.which(tool):
+            return [tool, *extra]
+    return None
+
+
+def _copy_with_tk(text: str) -> bool:
+    """Запасной путь без внешних программ: буфер через tkinter (Unicode на Windows)."""
+    try:
+        import tkinter
+    except Exception:  # noqa: BLE001 - tkinter нет в минимальной сборке Python
+        return False
+    try:
+        root = tkinter.Tk()
+        root.withdraw()
+        try:
+            root.clipboard_clear()
+            root.clipboard_append(text)
+            root.update()
+        finally:
+            root.destroy()
+        return True
+    except Exception:  # noqa: BLE001 - нет дисплея (сервер, CI) — просто не вышло
+        return False
+
+
+def copy_to_clipboard(text: str) -> str | None:
+    """Кладёт текст в буфер обмена. Возвращает имя сработавшего способа или None."""
+    if os.name == "nt" and _copy_with_tk(text):
+        return "tkinter"
+    cmd = _clipboard_command()
+    if cmd:
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=text.encode("utf-8", errors="replace"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return cmd[0]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if os.name != "nt" and _copy_with_tk(text):
+        return "tkinter"
+    return None
+
+
+def copy_text_or_warn(text: str, what: str) -> bool:
+    """Копирует текст и сообщает итог; False — буфер недоступен, текст не потерян."""
+    used = copy_to_clipboard(text)
+    if used:
+        console.print(
+            f"[green]скопировано в буфер обмена: {translate_text(what)}[/green] [dim]({used})[/dim]"
+        )
+        return True
+    console.print("[yellow]буфер обмена недоступен — текст не скопирован[/yellow]")
+    return False
+
+
+def record_history(report: dict[str, Any]) -> Path | None:
+    """Дописывает итог прогона в .runtime/history.jsonl, обрезая старые строки."""
+    trace = report.get("trace") or {}
+    node = report.get("node") or {}
+    entry = {
+        "ts": report.get("generated_at"),
+        "mode": report.get("mode"),
+        "node": node.get("remark"),
+        "protocol": node.get("protocol"),
+        "exit_ip": trace.get("ip"),
+        "country": trace.get("geo_country") or trace.get("country"),
+        "colo": trace.get("colo"),
+        "summary": report.get("summary"),
+    }
+    try:
+        HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        lines = []
+        if HISTORY_FILE.is_file():
+            lines = [line for line in HISTORY_FILE.read_text(encoding="utf-8").splitlines() if line.strip()]
+        lines.append(json.dumps(entry, ensure_ascii=False))
+        if len(lines) > HISTORY_LIMIT:
+            lines = lines[-HISTORY_LIMIT:]
+        HISTORY_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return HISTORY_FILE
+    except OSError as exc:
+        console.print(f"[yellow]история не записана: {exc}[/yellow]")
+        return None
+
+
+def load_history(limit: int = 20) -> list[dict[str, Any]]:
+    if limit <= 0 or not HISTORY_FILE.is_file():
+        return []
+    entries: list[dict[str, Any]] = []
+    for line in HISTORY_FILE.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            entries.append(item)
+    return entries[-limit:]
+
+
+def history_delta(prev: dict[str, Any] | None, cur: dict[str, Any]) -> list[str]:
+    """Что изменилось между соседними прогонами: пустой список — всё то же самое."""
+    if not prev:
+        return []
+    changes: list[str] = []
+    if (prev.get("exit_ip") or "") != (cur.get("exit_ip") or ""):
+        changes.append(f"выход {prev.get('exit_ip') or '?'} -> {cur.get('exit_ip') or '?'}")
+    if (prev.get("country") or "") != (cur.get("country") or ""):
+        changes.append(f"страна {prev.get('country') or '?'} -> {cur.get('country') or '?'}")
+    if (prev.get("colo") or "") != (cur.get("colo") or ""):
+        changes.append(f"colo {prev.get('colo') or '?'} -> {cur.get('colo') or '?'}")
+    if (prev.get("node") or "") != (cur.get("node") or ""):
+        changes.append(f"узел {prev.get('node') or '?'} -> {cur.get('node') or '?'}")
+    if (prev.get("mode") or "") != (cur.get("mode") or ""):
+        changes.append(f"режим {prev.get('mode') or '?'} -> {cur.get('mode') or '?'}")
+    old, new = prev.get("summary") or {}, cur.get("summary") or {}
+    for key, label in (("ok", "норма"), ("warn", "внимание"), ("alert", "критично")):
+        diff = int(new.get(key, 0) or 0) - int(old.get(key, 0) or 0)
+        if diff:
+            changes.append(f"{label} {'+' if diff > 0 else ''}{diff}")
+    return changes
+
+
+def history_overview(entries: list[dict[str, Any]]) -> str:
+    """Итог по окну истории: где менялся выход и узел, как шли критические строки."""
+    pairs = list(zip(entries, entries[1:]))
+    exit_switches = sum(1 for a, b in pairs if (a.get("exit_ip") or "") != (b.get("exit_ip") or ""))
+    node_switches = sum(1 for a, b in pairs if (a.get("node") or "") != (b.get("node") or ""))
+    exits = sorted({str(e.get("exit_ip") or "?") for e in entries})
+    first_alert = int((entries[0].get("summary") or {}).get("alert", 0) or 0)
+    last_alert = int((entries[-1].get("summary") or {}).get("alert", 0) or 0)
+    return (
+        f"сравнение: выход {', '.join(exits)}; смен выхода {exit_switches}; "
+        f"смен узла {node_switches}; критично {first_alert} -> {last_alert}"
+    )
+
+
+def history_table_text(entries: list[dict[str, Any]]) -> str:
+    """Таблица истории в тексте: колонки через табуляцию, годно для чата и таблиц."""
+    lines = [translate_text("когда\tрежим\tузел\tвыход\tнорма/внимание/критично\tизменения")]
+    for index, item in enumerate(entries):
+        summary = item.get("summary") or {}
+        exit_line = str(item.get("exit_ip") or "?")
+        if item.get("country"):
+            exit_line += f" ({item['country']})"
+        counts = f"{summary.get('ok', 0)}/{summary.get('warn', 0)}/{summary.get('alert', 0)}"
+        changes = "; ".join(
+            translate_text(change) for change in history_delta(entries[index - 1] if index else None, item)
+        ) or "—"
+        stamp = str(item.get("ts") or "").replace("T", " ")[:19]
+        lines.append("\t".join((_tsv_cell(stamp), _tsv_cell(item.get("mode") or "?"),
+                                _tsv_cell(item.get("node") or "?"), _tsv_cell(exit_line),
+                                counts, _tsv_cell(changes))))
+    lines.append(translate_text(history_overview(entries)))
+    return "\n".join(lines) + "\n"
+
+
+def render_history(limit: int = 20, copy: bool = False) -> int:
+    entries = load_history(limit)
+    if not entries:
+        console.print("[dim]история пока пуста — прогонов ещё не было[/dim]")
+        return EXIT_OK
+    table = Table(title=f"история проверок (последние {len(entries)})", show_lines=False)
+    table.add_column("когда", no_wrap=True)
+    table.add_column("режим", no_wrap=True)
+    table.add_column("узел")
+    table.add_column("выход", no_wrap=True)
+    table.add_column("норма/внимание/критично", no_wrap=True)
+    for item in entries:
+        summary = item.get("summary") or {}
+        stamp = str(item.get("ts") or "").replace("T", " ")[:19]
+        exit_line = str(item.get("exit_ip") or "?")
+        country = item.get("country")
+        if country:
+            exit_line += f" ({country})"
+        counts = f"{summary.get('ok', 0)}/{summary.get('warn', 0)}/{summary.get('alert', 0)}"
+        table.add_row(stamp, str(item.get("mode") or "?"), str(item.get("node") or "?"), exit_line, counts)
+    console.print(table)
+    # Изменения печатаем строками, а не колонкой: на узком экране таблица
+    # сжимается и шестой столбец пропадает вместе с самым важным.
+    for index in range(1, len(entries)):
+        changes = history_delta(entries[index - 1], entries[index])
+        stamp = str(entries[index].get("ts") or "").replace("T", " ")[:19]
+        if changes:
+            body = "; ".join(translate_text(change) for change in changes)
+            console.print(f"  [yellow]{stamp}[/yellow] — {body}")
+    console.print(f"[dim]{history_overview(entries)}[/dim]")
+    if copy:
+        copy_text_or_warn(history_table_text(entries), "история проверок")
+    return EXIT_OK
+
+
+def dry_run_plan(args: argparse.Namespace, nodes: list[Node], mode: str | None = None) -> int:
+    """Показывает, что произойдёт при запуске, и ничего не запускает."""
+    scenario = mode or choose_mode(args)
+    table = Table(title="сухой прогон — сеть и Xray не запускаются", show_lines=False)
+    table.add_column("#", justify="right")
+    table.add_column("узел")
+    table.add_column("адрес", no_wrap=True)
+    table.add_column("протокол", no_wrap=True)
+    chosen = None
+    if getattr(args, "node", None):
+        indices = [i for i in range(1, len(nodes) + 1)]
+        chosen = args.node if args.node in indices else None
+    elif nodes:
+        chosen = 1
+    for index, node in enumerate(nodes, 1):
+        marker = "→ " if index == chosen else ""
+        table.add_row(str(index), f"{marker}{node.remark}", node.internet_address(), node.protocol)
+    console.print(table)
+    plan = Table.grid(padding=(0, 2))
+    plan.add_column(style="bold cyan", no_wrap=True)
+    plan.add_column()
+    plan.add_row("сценарий", str(scenario))
+    plan.add_row("SOCKS5", f"127.0.0.1:{args.port}")
+    plan.add_row("системный прокси", f"да (HTTP {getattr(args, 'http_port', None) or 'SOCKS+1'})" if args.system_proxy else "нет")
+    plan.add_row("стенд", "не поднимать" if args.no_stand else f"127.0.0.1:{args.stand_port}")
+    plan.add_row("оценка узлов", "да" if (args.score or args.auto) else "нет")
+    plan.add_row("отчёт JSON", str(getattr(args, "export_json", None) or "—"))
+    plan.add_row("отчёт HTML", str(getattr(args, "export_html", None) or "—"))
+    console.print(plan)
+    if chosen is None:
+        console.print("[yellow]номер узла вне таблицы — при запуске будет ошибка[/yellow]")
+        return EXIT_USAGE
+    return 0
+
+
+DOCTOR_SCHEMA = "mirrorwaf.doctor.v1"
+
+
+def collect_doctor_checks() -> list[dict[str, str]]:
+    """Проверки самодиагностики: id (стабильный для скриптов), name, status, detail."""
+    import importlib.util
+
+    checks: list[dict[str, str]] = []
+
+    def add(check_id: str, name: str, status: str, detail: str) -> None:
+        checks.append({"id": check_id, "name": name, "status": status, "detail": detail})
+
+    py_ok = sys.version_info >= (3, 11)
+    add("python", "Python", "ok" if py_ok else "fail",
+        f"{sys.version.split()[0]} ({sys.executable})")
+    if os.name == "nt":
+        add("os", "Windows", "ok", "Windows x64")
+    elif nonwin_proxy.available():
+        add("os", "ОС", "ok",
+            f"не Windows: системный прокси экспериментально — {nonwin_proxy.describe()}")
+    else:
+        add("os", "ОС", "warn",
+            "не Windows: системный прокси недоступен (нужен macOS networksetup или GNOME gsettings)")
+    xray = find_xray(None)
+    add("xray", "Xray", "ok" if xray else "warn",
+        str(xray) if xray else "не найден: скачается сам или укажи --xray")
+    camou_pkg = importlib.util.find_spec("camoufox") is not None
+    camou_bin = any((p / "camoufox.exe").is_file() for p in (
+        RUNTIME_DIR / "camoufox", ROOT / ".venv" / "Lib" / "site-packages" / "camoufox"))
+    add("camoufox", "Camoufox", "ok" if camou_pkg and camou_bin else "warn",
+        "пакет и бинарник на месте" if camou_pkg and camou_bin
+        else ("пакет есть, бинарник не скачан (uv run python -m camoufox fetch)"
+              if camou_pkg else "пакет не установлен: uv sync --extra browser"))
+    keys = crypt_keys_file()
+    if keys:
+        keys_ok, keys_detail = verify_crypt_keys(keys)
+        add("crypt_keys", "crypt_keys", "ok" if keys_ok else "fail", f"{keys} — {keys_detail}")
+    else:
+        add("crypt_keys", "crypt_keys", "warn", "нет ключей для v2raytun://crypt/ и happ://crypt3/")
+    try:
+        ensure_runtime()
+        probe = RUNTIME_DIR / ".doctor.tmp"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        write_ok = True
+        detail = str(RUNTIME_DIR)
+    except OSError as exc:
+        write_ok = False
+        detail = f"{type(exc).__name__}: {exc}"
+    add("runtime", "Запись в .runtime", "ok" if write_ok else "fail", detail)
+    port = free_port(DEFAULT_PORT)
+    add("socks_port", "Порт SOCKS5", "ok" if port is not None else "warn",
+        f"{port} свободен" if port is not None else "нет свободного порта")
+    add("stand", "Стенд", "ok",
+        f"порт {DEFAULT_STAND_PORT}: {'свободен' if free_port(DEFAULT_STAND_PORT) is not None else 'занят'}")
+    return checks
+
+
+def doctor_report(
+    checks: list[dict[str, str]], exit_code: int, warnings: list[str] | None = None
+) -> dict[str, Any]:
+    """Машиночитаемый итог --doctor: стабильная схема mirrorwaf.doctor.v1."""
+    from mirrorwaf import __version__
+
+    counts = {st: sum(1 for c in checks if c["status"] == st) for st in ("ok", "warn", "fail")}
+    if _LANG != "ru":
+        checks = [
+            {
+                **check,
+                "name": translate_text(str(check.get("name", ""))),
+                "detail": translate_text(str(check.get("detail", ""))),
+            }
+            for check in checks
+        ]
+    return {
+        "schema": DOCTOR_SCHEMA,
+        "version": __version__,
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "ok": exit_code == EXIT_OK,
+        "exit_code": exit_code,
+        "counts": counts,
+        "checks": checks,
+        "warnings": list(warnings or []),
+    }
+
+
+def emit_json(payload: Any) -> None:
+    """Печатает JSON в stdout как UTF-8: так его читают CI и пайпы на любой консоли."""
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    stream = getattr(sys.stdout, "buffer", None)
+    if stream is not None:
+        try:
+            stream.write((text + "\n").encode("utf-8"))
+            stream.flush()
+            return
+        except (AttributeError, OSError):
+            pass
+    print(text)
+
+
+def run_doctor(json_output: bool = False) -> int:
+    """Самодиагностика окружения без сети и без запуска туннеля.
+
+    Коды выхода: 0 — всё в порядке, 1 — есть FAIL, 3 — есть только
+    предупреждения. С json_output=True в stdout идёт один JSON-объект, а всё,
+    что по пути напечатали бы проверки, попадает в поле warnings.
+    """
+    captured = ""
+    if json_output:
+        with console.capture() as capture:
+            checks = collect_doctor_checks()
+        captured = capture.get()
+    else:
+        checks = collect_doctor_checks()
+    has_fail = any(c["status"] == "fail" for c in checks)
+    has_warn = any(c["status"] == "warn" for c in checks)
+    code = EXIT_ERROR if has_fail else (EXIT_DOCTOR_WARN if has_warn else EXIT_OK)
+    if json_output:
+        warnings = [line.strip() for line in captured.splitlines() if line.strip()]
+        emit_json(doctor_report(checks, code, warnings))
+        return code
+    styles = {"ok": "[green]OK[/green]", "warn": "[yellow]WARN[/yellow]", "fail": "[red]FAIL[/red]"}
+    table = Table(title="Диагностика MirrorWAF", show_header=True, header_style="bold")
+    table.add_column("проверка", no_wrap=True)
+    table.add_column("статус", no_wrap=True)
+    table.add_column("детали", overflow="fold")
+    for check in checks:
+        table.add_row(check["name"], styles[check["status"]], check["detail"])
+    console.print(table)
+    console.print(f"[dim]{EXIT_CODES_HELP}[/dim]")
+    return code
 
 
 def run_stand_child() -> int:
@@ -6346,7 +8766,7 @@ def ask_next_run() -> str | None:
     """
     names = list(MODES)
     try:
-        answer = Prompt.ask("[bold]Enter[/bold] — закрыть, [bold]1–3[/bold] — новый прогон", default="")
+        answer = Prompt.ask(f"[bold]Enter[/bold] — закрыть, [bold]1–{len(names)}[/bold] — новый прогон", default="")
     except (EOFError, KeyboardInterrupt):
         return None
     answer = answer.strip()
@@ -6355,21 +8775,366 @@ def ask_next_run() -> str | None:
     return None
 
 
+def read_subscription_file(path: str) -> list[str]:
+    """Ссылки из --subs-file: по одной в строке, пустые строки и #-комментарии пропускаются."""
+    source = Path(path).expanduser()
+    try:
+        text = source.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise RuntimeError(f"файл подписок недоступен: {exc}") from exc
+    links = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    if not links:
+        raise RuntimeError(f"в {source} нет ссылок подписки")
+    return links
+
+
+def run_subs_file(args: argparse.Namespace) -> int:
+    """--subs-file: полный прогон по каждой ссылке по очереди, без меню и пауз.
+
+    Прогоны идут в неинтерактивном режиме (--auto): выбор узла и починка — по
+    тем же правилам, что и в пакетном запуске. Ссылки на экран не печатаются,
+    только замаскированный домен. Ошибка одной ссылки не останавливает пакет.
+    """
+    try:
+        links = read_subscription_file(args.subs_file)
+    except RuntimeError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return EXIT_USAGE
+    if getattr(args, "link", None):
+        console.print("[dim]--link игнорируется: ссылки берутся из --subs-file[/dim]")
+    args.auto = True
+    args.no_wait = True
+    total = len(links)
+    code = 0
+    for index, link in enumerate(links, 1):
+        console.print(
+            f"\n[bold]подписка {index}/{total}[/bold] [dim]{_mask_subscription(link)}[/dim]"
+        )
+        args.link = link
+        args.header = index == 1
+        try:
+            current = run(args)
+        except KeyboardInterrupt:
+            console.print("\n[yellow]прервано[/yellow]")
+            return 130
+        except Exception as exc:  # noqa: BLE001 - одна битая ссылка не рушит пакет
+            console.print(f"[bold red]ошибка:[/bold red] {type(exc).__name__}: {exc}")
+            current = 1
+        code = current or code
+    return code
+
+
+SHELL_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("/help", "этот список и примеры"),
+    ("/mode [имя]", "сценарий работы: mirror, browser, isolated, system"),
+    ("/lang [ru|en]", "язык интерфейса"),
+    ("/doctor", "самодиагностика окружения"),
+    ("/history [N]", "последние N прогонов (по умолчанию 20)"),
+    ("/stop", "остановить фоновый Xray и вернуть прокси"),
+    ("/clear", "очистить экран"),
+    ("/quit", "выход (или Ctrl+D)"),
+)
+
+LINK_PREFIXES = (
+    "vless://", "vmess://", "trojan://", "ss://", "ssr://", "socks5://", "socks5h://",
+    "socks://", "http://", "https://", "v2raytun://", "happ://",
+)
+
+
+def is_link_like(text: str) -> bool:
+    """Похоже ли введённое на ссылку подписки или конфигурации."""
+    raw = text.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return False
+    return raw.lower().startswith(LINK_PREFIXES)
+
+
+def classify_shell_input(line: str) -> tuple[str, str, str]:
+    """Разбирает строку сессии: («empty»|«command»|«link»|«text», имя, аргумент)."""
+    raw = line.strip()
+    if not raw:
+        return ("empty", "", "")
+    if raw.startswith("/"):
+        name, _, arg = raw[1:].partition(" ")
+        return ("command", name.strip().lower(), arg.strip())
+    if is_link_like(raw):
+        return ("link", raw, "")
+    return ("text", raw, "")
+
+
+def render_shell_header(mode: str) -> None:
+    """Компактная шапка сессии в духе Codex CLI: марка, сценарий, язык."""
+    from mirrorwaf import __version__
+
+    console.print()
+    console.print(
+        f"[bold]›_ MirrorWAF {__version__}[/bold]  [dim]·[/dim]  {mode}  "
+        f"[dim]·[/dim]  {LANG_NAMES.get(lang(), lang())}"
+    )
+    console.print("[dim]вставь ссылку подписки или набери /help — команды и примеры[/dim]")
+    console.print()
+
+
+def render_shell_help(mode: str) -> None:
+    table = Table(title="команды", show_header=True, header_style="bold")
+    table.add_column("команда", style="cyan", no_wrap=True)
+    table.add_column("что делает")
+    for command, about in SHELL_COMMANDS:
+        table.add_row(command, about)
+    console.print(table)
+    console.print(f"[dim]сейчас: сценарий {mode} · язык {lang()}[/dim]")
+    console.print("[dim]ссылку можно вставить прямо в строку «›» и нажать Enter[/dim]")
+    console.print("[dim]Tab дополняет команду, ↑/↓ — история ввода, Ctrl+D или /quit — выход[/dim]")
+
+
+def _read_line_msvcrt(prompt: str, history: list[str]) -> str:
+    """Ввод строки на Windows: стрелки истории, Tab-дополнение, Backspace."""
+    import msvcrt
+
+    buffer = ""
+    cursor = 0
+    position = len(history)
+    drawn = len(prompt)
+
+    def redraw() -> None:
+        nonlocal drawn
+        line = prompt + buffer
+        tail = " " * max(0, drawn - len(line))
+        sys.stdout.write("\r" + line + tail + "\r" + prompt + buffer[:cursor])
+        sys.stdout.flush()
+        drawn = len(line)
+
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    while True:
+        key = msvcrt.getwch()
+        if key in ("\r", "\n"):
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            return buffer
+        if key == "\x03":
+            raise KeyboardInterrupt
+        if key == "\x04":
+            if not buffer:
+                raise EOFError
+            continue
+        if key in ("\x00", "\xe0"):
+            code = msvcrt.getwch()
+            if code == "H" and position > 0:
+                position -= 1
+                buffer, cursor = history[position], len(history[position])
+                redraw()
+            elif code == "P" and position < len(history):
+                position += 1
+                buffer = "" if position == len(history) else history[position]
+                cursor = len(buffer)
+                redraw()
+            elif code == "K" and cursor > 0:
+                cursor -= 1
+                redraw()
+            elif code == "M" and cursor < len(buffer):
+                cursor += 1
+                redraw()
+            elif code == "S" and cursor < len(buffer):
+                buffer = buffer[:cursor] + buffer[cursor + 1:]
+                redraw()
+            continue
+        if key == "\t":
+            matches = [name for name, _ in SHELL_COMMANDS if name.startswith(buffer)]
+            if len(matches) == 1:
+                buffer = matches[0] + " "
+                cursor = len(buffer)
+                redraw()
+            elif matches:
+                sys.stdout.write("\r\n" + "  ".join(matches) + "\r\n")
+                sys.stdout.flush()
+                drawn = 0
+                redraw()
+            continue
+        if key == "\b":
+            if cursor > 0:
+                buffer = buffer[:cursor - 1] + buffer[cursor:]
+                cursor -= 1
+                redraw()
+            continue
+        if ord(key) < 32:
+            continue
+        buffer = buffer[:cursor] + key + buffer[cursor:]
+        cursor += 1
+        redraw()
+
+
+def _read_shell_line(prompt: str, history: list[str]) -> str:
+    if os.name == "nt" and sys.stdin.isatty() and sys.stdout.isatty():
+        return _read_line_msvcrt(prompt, history)
+    return input(prompt)
+
+
+def interactive_shell(
+    *,
+    initial_argv: list[str] | None = None,
+    reader: Callable[[str], str] | None = None,
+) -> int:
+    """Сессия в стиле Codex CLI: приглашение «›», вставь ссылку или команду /."""
+    base_argv = list(initial_argv or [])
+    state = load_state()
+    saved_mode = state.get("mode")
+    mode = saved_mode if saved_mode in MODES else "mirror"
+    history: list[str] = []
+    ask = reader or (lambda prompt: _read_shell_line(prompt, history))
+    render_shell_header(mode)
+
+    def persist_mode(value: str) -> None:
+        current = load_state()
+        current["mode"] = value
+        save_state(current)
+
+    while True:
+        try:
+            line = ask("› ")
+        except EOFError:
+            console.print("[dim]выход[/dim]")
+            return EXIT_OK
+        except KeyboardInterrupt:
+            console.print("")
+            console.print("[dim]Ctrl+D или /quit — выход[/dim]")
+            continue
+        text = line.strip()
+        if text and (not history or history[-1] != text):
+            history.append(text)
+        kind, name, arg = classify_shell_input(line)
+        if kind == "empty":
+            continue
+        if kind == "text":
+            console.print(
+                "[yellow]это не похоже на ссылку — вставь vless://, trojan://, vmess://, ss:// "
+                "или https://, либо набери /help[/yellow]"
+            )
+            continue
+        if kind == "link":
+            run_args = parse_cli(base_argv)
+            apply_language(run_args)
+            run_args.link = name
+            run_args.mode = mode
+            run_args.header = False
+            run_args.no_wait = True
+            try:
+                run(run_args)
+            except KeyboardInterrupt:
+                console.print("\n[yellow]прервано[/yellow]")
+            except Exception as exc:  # noqa: BLE001 - ошибка одного прогона не рушит сессию
+                console.print(f"[bold red]ошибка:[/bold red] {type(exc).__name__}: {exc}")
+            console.print()
+            continue
+        if name in ("help", "?"):
+            render_shell_help(mode)
+        elif name in ("quit", "exit", "q"):
+            console.print("[dim]выход[/dim]")
+            return EXIT_OK
+        elif name == "clear":
+            console.clear()
+            render_shell_header(mode)
+        elif name == "mode":
+            if arg:
+                wanted = arg.strip().lower()
+                if wanted not in MODES:
+                    console.print(
+                        f"[yellow]сценарий не найден: {wanted} — доступны: "
+                        f"{', '.join(MODES)}[/yellow]"
+                    )
+                    continue
+                mode = wanted
+            else:
+                picked = choose_mode(parse_cli([]))
+                if picked in MODES:
+                    mode = picked
+            persist_mode(mode)
+            console.print(f"[green]сценарий: {mode}[/green]")
+        elif name == "lang":
+            if arg:
+                wanted = arg.strip().lower()
+                if wanted not in UI_LANGS:
+                    console.print(f"[yellow]неизвестный язык: {wanted} — доступны: ru, en[/yellow]")
+                    continue
+                set_lang(wanted)
+                current = load_state()
+                current["lang"] = wanted
+                save_state(current)
+                console.print(f"[green]язык: {LANG_NAMES[wanted]}[/green]")
+                render_shell_header(mode)
+            else:
+                lang_menu()
+        elif name == "doctor":
+            run_doctor()
+        elif name == "history":
+            limit = int(arg) if arg.isdigit() else 20
+            render_history(max(1, limit))
+        elif name == "stop":
+            stop_args = parse_cli(base_argv)
+            apply_language(stop_args)
+            stop_args.stop = True
+            stop_args.header = False
+            try:
+                run(stop_args)
+            except Exception as exc:  # noqa: BLE001
+                console.print(f"[bold red]ошибка:[/bold red] {type(exc).__name__}: {exc}")
+        else:
+            console.print(f"[yellow]неизвестная команда /{name} — набери /help[/yellow]")
+
+
+def parse_cli(argv: list[str]) -> argparse.Namespace:
+    """Разбор аргументов с учётом --config: файл задаёт значения по умолчанию для флагов."""
+    parser = build_parser()
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config")
+    pre.add_argument("--scenario")
+    known, _ = pre.parse_known_args(argv)
+    if known.scenario and not known.config:
+        console.print("[red]конфиг: --scenario используется только вместе с --config[/red]")
+        raise SystemExit(EXIT_USAGE)
+    if known.config:
+        try:
+            cfg = resolve_scenario_config(known.config, known.scenario)
+        except (RuntimeError, ValueError, OSError) as exc:
+            console.print(f"[red]конфиг: {exc}[/red]")
+            raise SystemExit(EXIT_USAGE) from exc
+        parser.set_defaults(**cfg)
+    return parser.parse_args(argv)
+
+
 def main(argv: list[str] | None = None) -> int:
     if os.environ.get("LAB_STAND_ONLY") == "1":
         return run_stand_child()
-    args = build_parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = parse_cli(raw_argv)
     apply_language(args)
+    if not raw_argv and sys.stdin.isatty() and sys.stdout.isatty():
+        return interactive_shell(initial_argv=raw_argv)
+    if getattr(args, "history", None) is not None:
+        return render_history(int(args.history), copy=bool(getattr(args, "copy", False)))
+    if getattr(args, "doctor", False):
+        return run_doctor(json_output=bool(getattr(args, "json", False)))
+    if getattr(args, "json", False):
+        console.print("[red]--json работает только вместе с --doctor[/red]")
+        return EXIT_USAGE
+    if getattr(args, "subs_file", None):
+        code = run_subs_file(args)
+        pause_before_close(code)
+        return code
     code = 0
     while True:
         try:
             code = run(args)
         except KeyboardInterrupt:
             console.print("\n[yellow]прервано[/yellow]")
-            code = 130
+            code = EXIT_INTERRUPTED
         except Exception as exc:
             console.print(f"[bold red]ошибка:[/bold red] {type(exc).__name__}: {exc}")
-            code = 1
+            code = EXIT_ERROR
         # После нормального прогона в живом окне вместо пустой консоли снова
         # показываем базовое окно: Xray уже остановлен, прокси возвращён, но
         # перезапускать .exe ради нового сценария не нужно.
@@ -6381,7 +9146,12 @@ def main(argv: list[str] | None = None) -> int:
         mode = ask_next_run()
         if mode is None:
             break
-        args = build_parser().parse_args([])
+        again: list[str] = []
+        if getattr(args, "config", None):
+            again += ["--config", str(args.config)]
+        if getattr(args, "scenario", None):
+            again += ["--scenario", str(args.scenario)]
+        args = parse_cli(again)
         apply_language(args)
         apply_mode(args, mode)
         args.header = False

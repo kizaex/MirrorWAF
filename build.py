@@ -36,7 +36,18 @@ HIDDEN_IMPORTS = (
     "uvicorn.lifespan.on",
     "anyio._backends._asyncio",
 )
-EXCLUDES = ("tkinter", "matplotlib", "PyQt5", "PyQt6", "PySide6", "IPython", "pytest")
+EXCLUDES = (
+    "tkinter",
+    "matplotlib",
+    "PyQt5",
+    "PyQt6",
+    "PySide6",
+    "IPython",
+    "pytest",
+    "setuptools",
+    "pkg_resources",
+    "_distutils_hack",
+)
 #: Пакеты, которые читают файлы данных из своего каталога во время работы.
 #: Хуков PyInstaller для них нет, поэтому в бандл попадал только код, а
 #: language_tags\\data\\json\\index.json, fpgen\\data\\*.zst и territoryInfo.xml
@@ -115,6 +126,8 @@ def build_command(with_browser: bool, runtime_tmpdir: str | None = None) -> list
         str(ROOT),
         "--collect-submodules",
         "uvicorn",
+        "--collect-submodules",
+        "mirrorwaf",
     ]
     for name in HIDDEN_IMPORTS:
         cmd += ["--hidden-import", name]
@@ -152,7 +165,7 @@ def main() -> int:
     parser.add_argument(
         "--runtime-tmpdir",
         default=None,
-        help=r"папка распаковки onefile внутри .exe (например, D:\MirrorWAF\tmp), если %TEMP% запрещён",
+        help=r"папка распаковки onefile внутри .exe (например, D:\MirrorWAF\tmp), если %%TEMP%% запрещён",
     )
     args = parser.parse_args()
 

@@ -296,6 +296,102 @@ function basicSignals() {
   }, null);
 }
 
+function probeAutomation() {
+  return safe(() => {
+    const markers = [];
+    if (navigator.webdriver === true) markers.push('navigator.webdriver=true');
+    const winKeys = ['__playwright', '__pw_manual', '__PW_inspect', 'domAutomation', 'domAutomationController', '_phantom', 'callPhantom', '_selenium', '__nightmare'];
+    winKeys.forEach((k) => {
+      if (k in window && window[k] !== undefined) markers.push('window.' + k);
+    });
+    if (Object.keys(window).some((k) => k.startsWith('cdc_') || k.startsWith('$cdc_'))) {
+      markers.push('cdc_chromedriver');
+    }
+    return {
+      webdriver: navigator.webdriver === true,
+      markers,
+    };
+  }, { webdriver: false, markers: [] });
+}
+
+function probeNativeLies() {
+  return safe(() => {
+    const lies = [];
+    const checks = [
+      ['Canvas.toDataURL', HTMLCanvasElement && HTMLCanvasElement.prototype && HTMLCanvasElement.prototype.toDataURL],
+      ['Canvas2D.getImageData', CanvasRenderingContext2D && CanvasRenderingContext2D.prototype && CanvasRenderingContext2D.prototype.getImageData],
+      ['WebGL.getParameter', typeof WebGLRenderingContext !== 'undefined' && WebGLRenderingContext.prototype && WebGLRenderingContext.prototype.getParameter],
+      ['Date.getTimezoneOffset', Date.prototype && Date.prototype.getTimezoneOffset],
+      ['Intl.resolvedOptions', Intl && Intl.DateTimeFormat && Intl.DateTimeFormat.prototype && Intl.DateTimeFormat.prototype.resolvedOptions],
+      ['navigator.sendBeacon', navigator && navigator.sendBeacon],
+    ];
+    checks.forEach(([label, fn]) => {
+      if (typeof fn !== 'function') return;
+      try {
+        const src = Function.prototype.toString.call(fn);
+        if (!src.includes('[native code]')) lies.push(label);
+      } catch (e) {
+        lies.push(label + ':err');
+      }
+    });
+    return lies;
+  }, []);
+}
+
+async function probeWorkerConsistency(base) {
+  if (typeof Worker === 'undefined' || typeof Blob === 'undefined') {
+    return { supported: false, mismatches: [] };
+  }
+  return safeAsync(async () => {
+    const code = `
+      self.onmessage = () => {
+        const tz = (typeof Intl !== 'undefined' && Intl.DateTimeFormat)
+          ? (Intl.DateTimeFormat().resolvedOptions().timeZone || null)
+          : null;
+        self.postMessage({
+          user_agent: navigator.userAgent || null,
+          platform: navigator.platform || null,
+          language: navigator.language || null,
+          languages: Array.isArray(navigator.languages) ? navigator.languages.slice(0, 16) : null,
+          hardware_concurrency: navigator.hardwareConcurrency || null,
+          timezone: tz,
+        });
+      };
+    `;
+    const url = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+    const worker = new Worker(url);
+    try {
+      const data = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('worker timeout')), 2500);
+        worker.onmessage = (ev) => { clearTimeout(timer); resolve(ev.data); };
+        worker.onerror = (err) => { clearTimeout(timer); reject(err); };
+        worker.postMessage('go');
+      });
+      const mismatches = [];
+      if (data.user_agent && base.user_agent && data.user_agent !== base.user_agent) mismatches.push('user_agent');
+      if (data.platform && base.platform && data.platform !== base.platform) mismatches.push('platform');
+      if (data.timezone && base.timezone && data.timezone !== base.timezone) mismatches.push('timezone');
+      if (data.language && base.language && data.language.split('-')[0].toLowerCase() !== base.language.split('-')[0].toLowerCase()) {
+        mismatches.push('language');
+      }
+      const winCores = safe(() => navigator.hardwareConcurrency || null, null);
+      if (data.hardware_concurrency && winCores && data.hardware_concurrency !== winCores) {
+        mismatches.push('hardware_concurrency');
+      }
+      return {
+        supported: true,
+        mismatches,
+        worker_timezone: data.timezone,
+        worker_language: data.language,
+        worker_platform: data.platform,
+      };
+    } finally {
+      worker.terminate();
+      URL.revokeObjectURL(url);
+    }
+  }, { supported: false, mismatches: [] });
+}
+
 async function collectTelemetry() {
   const base = basicSignals();
   if (!base) throw new Error('базовые сигналы недоступны');
@@ -305,11 +401,19 @@ async function collectTelemetry() {
   const webgl = webglInfo();
   const rects = clientRectsInfo();
   const fonts = detectFonts();
+  const automation = probeAutomation();
+  const nativeLies = probeNativeLies();
 
-  const [audio1, audio2, candidates] = await Promise.all([
+  const [audio1, audio2, candidates, workerProbe, geoPerm] = await Promise.all([
     audioFingerprintOnce(),
     audioFingerprintOnce(),
     collectWebrtcIps(),
+    probeWorkerConsistency(base),
+    safeAsync(async () => {
+      if (!navigator.permissions || !navigator.permissions.query) return null;
+      const st = await navigator.permissions.query({ name: 'geolocation' });
+      return st ? String(st.state) : null;
+    }, null),
   ]);
 
   const devices = await safeAsync(async () => {
@@ -351,6 +455,19 @@ async function collectTelemetry() {
     device_memory_gb: safe(() => navigator.deviceMemory || null, null),
     color_depth: safe(() => screen.colorDepth, null),
     do_not_track: safe(() => navigator.doNotTrack, null),
+    webdriver: automation.webdriver,
+    automation_markers: automation.markers,
+    native_lies: nativeLies,
+    worker_mismatches: workerProbe.mismatches || [],
+    worker_timezone: workerProbe.worker_timezone || null,
+    worker_language: workerProbe.worker_language || null,
+    webrtc_api_present: typeof RTCPeerConnection !== 'undefined',
+    beacon_api_present: typeof navigator.sendBeacon === 'function',
+    intl_locale: safe(() => Intl.DateTimeFormat().resolvedOptions().locale || null, null),
+    intl_number_sample: safe(() => new Intl.NumberFormat().format(12345.67), null),
+    intl_date_sample: safe(() => new Intl.DateTimeFormat().format(new Date(Date.UTC(2026, 0, 15, 12, 0, 0))), null),
+    permissions_geo: geoPerm,
+    history_length: safe(() => window.history.length, null),
   };
   return base;
 }

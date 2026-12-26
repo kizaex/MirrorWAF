@@ -1,7 +1,15 @@
-﻿.runtime/
+.runtime/
 bin/
 dist/
+distdir/
+builddir/
+dist-nuitka/
 build/
+.tmp_audit/
+.tmp_probe/
+.tmppae83lia/
+tmppae83lia/
+.pytest_cache/
 *.spec
 .venv/
 __pycache__/
@@ -9,3 +17,7 @@ __pycache__/
 .mlai/
 nul
 static/art-compare.png
+.env
+*.db
+*.pem
+OWNER_SECRETS_LOCAL.md

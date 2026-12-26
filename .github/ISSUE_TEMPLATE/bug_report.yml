@@ -1,0 +1,45 @@
+name: Баг
+description: Что-то сломалось или ведёт себя не так, как описано
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "Не прикладывай ссылки на подписки, токены и cookies — замаскируй их."
+  - type: input
+    id: version
+    attributes:
+      label: Версия MirrorWAF
+      placeholder: "вывод `orchestrator.py --version`"
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Windows и Python
+      placeholder: "Windows 11 23H2, Python 3.12.7"
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Команда и сценарий
+      placeholder: "uv run python orchestrator.py --mode isolated --auto"
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Что ожидалось
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Что получилось (текст ошибки)
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Вывод `orchestrator.py --doctor`
+      render: text

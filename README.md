@@ -6,60 +6,20 @@
 
 <p align="center">
   <a href="https://github.com/kizaex/MirrorWAF/releases/latest"><img src="https://img.shields.io/github/v/release/kizaex/MirrorWAF?label=release&color=2f81f7" alt="latest release"></a>
+  <a href="https://github.com/kizaex/MirrorWAF/actions/workflows/ci.yml"><img src="https://github.com/kizaex/MirrorWAF/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3fb950" alt="license: MIT"></a>
   <img src="https://img.shields.io/badge/python-3.11%2B-3776ab" alt="python 3.11+">
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-6e7681" alt="platform: Windows 10/11 x64">
-  <a href="https://github.com/kizaex/MirrorWAF/actions/workflows/ci.yml"><img src="https://github.com/kizaex/MirrorWAF/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/kizaex/MirrorWAF/releases"><img src="https://img.shields.io/github/downloads/kizaex/MirrorWAF/total?label=downloads" alt="downloads"></a>
 </p>
 
-# MirrorWAF — see exactly what a website sees about your browser and your VPN node
+# MirrorWAF — a self-contained orchestrator for the mirror self-audit stand
 
-Antifraud does not block "a VPN". It blocks the mismatches: a Dutch IP next to a
-`Asia/Hong_Kong` timezone, a WebRTC address that betrays the real one, a canvas hash that
-changes between two reloads, a residential profile on a hosting ASN. MirrorWAF finds those
-mismatches on your own machine and prints them as one table — the browser's view on the left,
-your node's view on the right, `OK` / `WARN` / `ERROR` in between, and a fix on the spot.
-
-No cloud, no accounts, no telemetry of its own: the stand, the browser and the tunnel all run
-locally on one Windows box.
-
-## What you get
+One script, one console interface. It takes a subscription link, brings up its own Xray
+tunnel, and then runs one of three scenarios:
 
 ```
-| parameter            | fact: what the stand saw | reference                    | status |
-| IP exit              | 185.244.208.231          | 185.244.208.231              | OK     |
-| Country/city         | HK Hong Kong             | HK Hong Kong                 | OK     |
-| Timezone             | Asia/Hong_Kong           | Asia/Hong_Kong               | OK     |
-| Language             | zh-HK                    | zh-HK                        | OK     |
-| Screen               | 1920x1080, integers      | 1920x1080, whole pixels       | OK     |
-| WebRTC               | 185.244.208.231          | hidden or equal to exit IP    | OK     |
-| Canvas/Audio noise   | canvas stable, audio stable | fingerprint stable        | OK     |
-| WebGL                | ANGLE (NVIDIA D3D11)     | renderer matches stated OS    | OK     |
-| TLS fingerprint (JA4)| t13d1516h2_…            | same as a real Firefox        | OK     |
-| IP reputation        | AS203154 (hosting), risk 53 | no abuse, fraud < 21       | info   |
-| WAF check            | HTTP 403, request denied | a protected site lets you in  | ERROR  |
-```
-
-Above is the "mirror" block — only what the browser itself reported. Below it, the same table
-for our own probes through the node (TLS, DNS via SOCKS, TCP stack, reputation, WAF). Rows in
-red are split by culprit: configuration and browser are fixed automatically, a dirty node is
-never swapped blindly — you pick from the scored table.
-
-## Who it is for
-
-- **anti-detect / multi-account operators** who need to know why an account got burned
-  before touching a profile;
-- **people running a VLESS subscription** who want the cleanest node chosen by evidence
-  (exit IP, ASN, fraud, WAF) rather than by ping;
-- **privacy engineers and QA** who test fingerprint consistency (Camoufox, WebRTC, DNS,
-  JA4) without shipping the traffic to a third-party checker;
-- **anyone debugging "the site says I'm a bot"** and wanting a local, reproducible answer.
-
-## How it works
-
-```
-MirrorWAF: subscription -> Xray -> Cloudflare check -> one of three scenarios
+MirrorWAF: subscription -> Xray -> Cloudflare check -> one of four scenarios
 Camoufox -> SOCKS5 127.0.0.1:10808 -> Xray node -> Cloudflare -> stand
 ```
 
@@ -71,34 +31,77 @@ Camoufox -> SOCKS5 127.0.0.1:10808 -> Xray node -> Cloudflare -> stand
 - **Sterile browser** — Camoufox at 1920×1080 straight to `pixelscan.net` (or your own URL)
   on the cleanest node: get to work, not to diagnostics.
 - **System-wide VPN** — the whole of Windows through Xray, proxy settings restored on exit.
+- **Isolated browser** — Camoufox in a hard-isolated session: `--isolated` (persistent profile
+  with its own cookies and sticky hardware; Geo-Resident picks timezone, language and hardware
+  to match the exit country), `--ephemeral` (wipes the session on exit), `--paranoid`
+  (TCP kill-switch, WebRTC blocked, clean environment, strict isolation audit).
 
 Everything runs on one Windows machine. Camoufox, Xray and the stand are local; nothing
 leaves the box except the traffic itself.
 
+## What you get
+
+A self-audit tool for VPN/proxy connections that does not ask where to buy a subscription —
+it shows what the site and the network actually see:
+
+| Task | What MirrorWAF does |
+| --- | --- |
+| Check the tunnel for leaks | fact / reference / status table: IP, DNS, WebRTC, timezone, language, Canvas/WebGL/Audio |
+| Understand why a site blocks you | WAF page probe, fraud score, ASN and hosting flags for every node in the subscription |
+| Open a clean browser | Camoufox 1920×1080 on the cleanest node — straight to work |
+| Look like a local resident | Geo-Resident: matching hardware, time, language and timezone of the exit country |
+| Keep your real profile private | `--isolated` / `--ephemeral` / `--paranoid`: own profile, cookies, sticky hardware, kill-switch |
+| Tunnel the whole of Windows | `--mode system`: system proxy via Xray, settings restored on exit |
+| Fix what was found | Self-Fix Engine: `[F]` menu and autofix rules (node, proxy, WebRTC) |
+
+Everything is local: no account, no subscription, no telemetry to the developer.
+
+## Who it is for
+
+- anyone who checks their own VPN/proxy connection and wants to see mismatches before login;
+- security and antifraud specialists who need repeatable node and fingerprint checks;
+- subscription and panel owners who keep an eye on node cleanliness;
+- developers and contributors — open source (MIT) that can be embedded into other checks.
+
+## How it works
+
+The subscription link is parsed into nodes, the best node is picked by reputation and latency,
+and an Xray core is started locally on `127.0.0.1:10808`. The browser (Camoufox) and the
+local «Mirror» stand then see the same exit; any difference between what the browser reports
+and what the node reports is a leak. A browser fingerprint probe (`static/fp.js`) collects
+Canvas/WebGL/Audio and WebRTC data and compares it with the server-side truth.
+
 ## Contents
 
-- [Download](#download) · [Requirements](#requirements) · [Install](#install) · [Quick start](#quick-start)
-- [Nodes: the table comes before the tunnel](#nodes-the-table-comes-before-the-tunnel)
-- [The Mirror table and the fix policy](#the-mirror-table-and-the-fix-policy)
-- [Language](#language) · [Flags](#flags) · [Files](#files) · [Limits](#limits)
-- [Build a single .exe](#build-a-single-exe)
-- [Contributing](#contributing) · [Star the project](#star-the-project)
+| Path | What it is |
+| --- | --- |
+| `orchestrator.py` | CLI and scenario logic (mirror, browser, isolated, system) |
+| `server.py` | the «Mirror» stand: HTTPS + cloudflared quick tunnel + telemetry API |
+| `mirrorwaf/` | isolation, Geo-Persona, proxy parser, reputation gateways, bootstrap, doctor |
+| `tests/` | pytest suite |
+| `static/` | stand page, fingerprint probe, console emblem |
+| `docs/` | `emblem.md`, `ROADMAP.md` |
+| `CONTRIBUTING.md`, `SECURITY.md` | how to contribute and report vulnerabilities |
+
+## Language
+
+The console speaks Russian and English: choose in the first menu item or with `--lang ru|en`,
+the choice is saved in `.runtime/state.json`; with no flag the system locale decides.
 
 ## Download
 
-[**MirrorWAF.exe v1.1.0 — Windows x64**](https://github.com/kizaex/MirrorWAF/releases/download/v1.1.0/MirrorWAF.exe)
-— 82 761 061 bytes, one file, built with `--with-browser` (the Camoufox part is inside).
-
-```
-sha256  b802a5a44f6a3e19beab82caf5270a57698949ee5a12b14593034b263a8efda2
-```
+[**MirrorWAF.exe — Windows x64, latest release**](https://github.com/kizaex/MirrorWAF/releases/latest)
+— one file (MirrorWAF 1.2.0, ~19.5 MB): the CLI session and the `mirror` / `isolated` /
+`system` scenarios. The Camoufox browser part is not inside this build — without it `mirror`
+runs the network probes and reports that Camoufox is missing; run from source with
+`uv sync --extra browser` (or build with `--with-browser`) for browser scenarios. Size and
+`sha256` are listed on the `v1.2.0` release page.
 
 The binary is not code-signed, so the first launch meets SmartScreen — «Windows protected
 your PC» → *More info* → *Run anyway*; or clear the mark in advance with
-`powershell -c "Unblock-File .\MirrorWAF.exe"`. It unpacks itself into `%TEMP%`, so run it
-from a normal user profile; the unpack directory is fixed at build time
-(`python build.py --runtime-tmpdir D:\MirrorWAF\tmp`), not a runtime flag.
-Building it yourself — see [Build a single .exe](#build-a-single-exe).
+`powershell -c "Unblock-File .\MirrorWAF.exe"`. It unpacks itself into `%TEMP%`; if that path
+is not writable, pass `--runtime-tmpdir D:\MirrorWAF\tmp`. Building it yourself — see
+[Build a single .exe](#build-a-single-exe).
 
 ## Requirements
 
@@ -119,7 +122,7 @@ uv run python orchestrator.py
 ## Quick start
 
 ```bat
-:: interactive: menu of three scenarios, node table, then everything else
+:: interactive session (Codex-style «›» prompt): paste a link or type /help
 uv run python orchestrator.py
 
 :: one run, no questions (subscription link is remembered)
@@ -131,7 +134,21 @@ uv run python orchestrator.py --mode browser --url https://pixelscan.net
 uv run python orchestrator.py --mode system
 ```
 
-The link is remembered in `.runtime/state.json`, so the next launch asks nothing.
+With no arguments in a terminal (or a double-click on the `.exe`) a short session opens —
+paste a subscription link at the `›` prompt and press Enter, or use a slash command:
+
+| Command | What it does |
+| --- | --- |
+| `/mode [mirror\|browser\|isolated\|system]` | switch the scenario (saved between runs) |
+| `/lang [ru\|en]` | switch the interface language |
+| `/doctor` | environment self-check without network |
+| `/history [N]` | last N runs |
+| `/stop` | stop background Xray and restore the proxy |
+| `/clear`, `/quit` | clear the screen / exit (Ctrl+D works too) |
+
+Tab completes commands, ↑/↓ walks the input history, Ctrl+C prints a hint. Any non-link
+text gets a one-line hint instead of a traceback. The link is remembered in
+`.runtime/state.json`, so the next launch asks nothing.
 
 ## Nodes: the table comes before the tunnel
 
@@ -154,8 +171,7 @@ Measurements are cached for **30 minutes** in `.runtime/nodes.json`, keyed by no
 every table prints how old the measurement is (`measured: 12 min ago (cache kept 30 min)`).
 Without a fresh cache the nodes are measured in parallel, four at a time, each on its own
 temporary port: exit IP, ASN and hosting flags, reputation across several providers,
-WAF verdict and TCP latency. `--thorough` drops the cache and adds a connection column
-(packet loss, jitter, throughput).
+WAF verdict and TCP latency.
 
 ## The Mirror table and the fix policy
 
@@ -186,24 +202,25 @@ Item **1** splits the red rows by culprit:
 `--auto` takes the same path without questions, but it never swaps the node on its own:
 it prints the reason and exits with code 0 — pass `--node N` to pin a server.
 
-## Language
-
-`--lang en|ru`.
+## Language — `--lang en|ru`
 
 Resolution order: `--lang` beats the saved choice, the saved choice beats the system
 locale. A Russian locale means `ru`, anything else means `en`. The choice is stored in
 `.runtime/state.json` (`lang`) and can be switched from the start menu, item **4 — lang**.
 
-The language is applied at output: header, menus, node and X-ray tables, the fix menu and
-the main errors come out in the selected language. Deep diagnostic lines stay in Russian —
-that is the development language — and the translation catalogue (`TRANSLATIONS` in
-`orchestrator.py`) grows without touching the call sites.
+The language is applied at output: header, menus, node and X-ray tables, the fix menu,
+deep diagnostics (X-ray verdicts, browser isolation audit, components, `--doctor` in both
+human and `--json` form, `--history`) and runtime messages come out in the selected
+language. The translation catalogue (`TRANSLATIONS` in `orchestrator.py`) covers every
+printed message; adding a string keeps the call sites untouched.
 
 ## Flags
 
 ```bat
 uv run python orchestrator.py --link "happ://crypt3/..." --auto
 uv run python orchestrator.py --mode mirror --deep
+uv run python orchestrator.py --isolated --profile work --auto
+uv run python orchestrator.py --ephemeral --paranoid --auto
 uv run python orchestrator.py --profile work --profile-menu
 uv run python orchestrator.py --node 9
 uv run python orchestrator.py --hwid 7f3c9a1e2b...
@@ -213,9 +230,30 @@ uv run python orchestrator.py --system-proxy --http-port 20809
 uv run python orchestrator.py --no-stand
 uv run python orchestrator.py --keep
 uv run python orchestrator.py --stop
+uv run python orchestrator.py --doctor
+uv run python orchestrator.py --doctor --json
+uv run python orchestrator.py --mode mirror --copy
+uv run python orchestrator.py --history 10
+uv run python orchestrator.py --offline --mode mirror
 ```
 
 `--help` lists every flag (the flag descriptions themselves are in Russian).
+
+## Exit codes
+
+| code | meaning |
+|---|---|
+| `0` | success |
+| `1` | error, or `--doctor` found a FAIL |
+| `2` | bad arguments/config, no link, or the node is blocked |
+| `3` | `--doctor` found warnings only |
+| `4` | another instance is running or the local port is busy |
+| `130` | interrupted (Ctrl+C) |
+
+`--doctor --json` prints one JSON object (schema `mirrorwaf.doctor.v1`: `ok`, `exit_code`,
+`counts`, `checks`, `warnings`). `--offline` makes no network requests: probes use
+`.runtime/probes_cache.json` only (1-hour TTL, entries older than 30 days are dropped).
+`--copy` puts the report table or the history into the clipboard.
 
 ## Files
 
@@ -243,19 +281,18 @@ uv run python orchestrator.py --stop
 uv run python build.py
 ```
 
-The result is `dist/MirrorWAF.exe` (~19 MB, the stand inside); `--with-browser` adds
-the Camoufox part (~77 MB — that is what the v1.1.0 release ships).
+The result is `dist/MirrorWAF.exe` (~19.5 MB, the stand inside); `--with-browser` adds
+the Camoufox part (~77 MB — the `v1.2.0` release ships the build without it).
 
 ## Contributing
 
-Bug reports and pull requests are welcome. A good report contains: the mode you ran
-(`--mode mirror|browser|system`), the table rows in `ERROR`, and `--help` output.
-Use [Discussions](https://github.com/kizaex/MirrorWAF/discussions) for questions and
-node/subscription experience, [Issues](https://github.com/kizaex/MirrorWAF/issues) for
-reproducible bugs. Build and run first — see [Install](#install); the CI workflow checks
-that the tree compiles and that `pyproject.toml` and `server.py` carry the same version.
+Contributions are welcome: open an Issue or a PR from a fork (one focused change per PR,
+describe the problem and how to check it). Run `uv run pytest -q` before submitting;
+`CONTRIBUTING.md` has the full commands, `SECURITY.md` explains how to report vulnerabilities
+privately. CI compiles the tree, checks the version match and runs the tests.
 
 ## Star the project
 
-If the table saved you an account or an evening of guessing: a star is what makes the next
-person find MirrorWAF. It is the only promotion this project has.
+If MirrorWAF helped you, give the repository a star — that is how the right people find it.
+If something was missing or broke, tell us in Issues; it is the best way to make the tool
+more useful.
